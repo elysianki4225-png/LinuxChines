@@ -2443,6 +2443,7 @@ repair_pinyin_conf() {
                 ;;
             *=*)
                 key=${line%%=*}
+                # fcitx5 的 TranslateKey 里会有 a=/b= 这类单字母键，允许
                 # 键名必须合法（字母数字下划线点）
                 if [[ ! $key =~ ^[A-Za-z0-9_.]+$ ]]; then bad=1; continue; fi
                 # 没有小节头的裸键值：丢弃（fcitx5 读不了）

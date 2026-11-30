@@ -27,6 +27,7 @@ assert_eq() { if [[ $2 == "$3" ]]; then green "  ✔ $1"; PASSED=$((PASSED+1)); 
 assert_contains() { if grep -qF -- "$3" "$2" 2>/dev/null; then green "  ✔ $1"; PASSED=$((PASSED+1)); else red "  ✘ $1"; red "      文件 $2 缺少: [$3]"; FAILED=$((FAILED+1)); fi; }
 assert_not_contains() { if grep -qF -- "$3" "$2" 2>/dev/null; then red "  ✘ $1"; red "      $2 不应包含: [$3]"; FAILED=$((FAILED+1)); else green "  ✔ $1"; PASSED=$((PASSED+1)); fi; }
 
+# shellcheck disable=SC2329  # 由 trap EXIT 调用
 cleanup() {
     # 清理测试过程中在真实 /usr/share 下临时创建的挂载点目录
     rmdir /usr/share/fcitx5/inputmethod /usr/share/fcitx5 /usr/share/libime 2>/dev/null || true
@@ -273,15 +274,7 @@ run_isolated() {
             # 模拟一个真实图形会话：/run/user/1001/bus（脚本用它判断能否改 gsettings）
             if [[ -d /run/user ]]; then
                 mkdir -p /run/user/1001
-                python3 - <<'PYEOF2' 2>/dev/null || true
-import socket, os
-p = "/run/user/1001/bus"
-try:
-    os.unlink(p)
-except FileNotFoundError:
-    pass
-socket.socket(socket.AF_UNIX).bind(p)
-PYEOF2
+                [[ -S /run/user/1001/bus ]] || python3 -c "import socket; socket.socket(socket.AF_UNIX).bind('/run/user/1001/bus')" 2>/dev/null || true
                 chmod 755 /run/user/1001 2>/dev/null || true
             fi
             cd /root
