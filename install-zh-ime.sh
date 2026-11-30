@@ -2463,6 +2463,7 @@ repair_pinyin_conf() {
     else
         rm -f "$tmp"
     fi
+    unset seen_keys seen_sections
 }
 
 do_repair() {
