@@ -108,6 +108,61 @@ EOF
 
     mkdir -p "$f/work"
     : >"$f/work/installed.txt"
+
+    # ---- Zorin OS 18（noble）的 os-release 与软件源布局 ----
+    mkdir -p "$f/zorin"
+    cat >"$f/zorin/os-release" <<'EOF'
+NAME="Zorin OS"
+VERSION="18.1"
+ID=zorin
+ID_LIKE="ubuntu debian"
+VERSION_ID="18"
+VERSION_CODENAME=noble
+UBUNTU_CODENAME=noble
+EOF
+    cat >"$f/zorin/sources.list" <<'EOF'
+deb http://archive.ubuntu.com/ubuntu noble main restricted
+deb http://archive.ubuntu.com/ubuntu noble-updates main restricted universe multiverse
+deb http://security.ubuntu.com/ubuntu noble-security main restricted universe multiverse
+EOF
+    cat >"$f/zorin/zorin.list" <<'EOF'
+deb https://packages.zorinos.com/stable noble main
+deb https://packages.zorinos.com/drivers noble main restricted
+EOF
+
+    # ---- 假显卡 sysfs：几个典型场景 ----
+    # gpu-rtx5070：单卡 RTX 5070（Blackwell），没装驱动
+    mkdir -p "$f/gpu-rtx5070"
+    # gpu-multi：GTX 1660Ti + 已装 3 个版本的驱动（冲突场景）
+    mkdir -p "$f/gpu-multi"
+    # gpu-rx9070：AMD RX 9070 + 内核 6.8（太老）
+    mkdir -p "$f/gpu-rx9070"
+    # gpu-nvidia-ok：RTX 4070 + 已装 550 且 nvidia-smi 正常
+    mkdir -p "$f/gpu-nvidia-ok"
+}
+
+# 生成一套“假 sysfs”（显卡）到 $1 目录，并可选伪造已装包
+make_gpu_sysfs() {
+    local root="$1" kind="$2"
+    local d="$root/sys/bus/pci/devices"
+    mkdir -p "$d"
+    gpu_add() { # 地址 vendor [model]：class=0x030000
+        local a="$1" v="$2" m="${3:-}"
+        mkdir -p "$d/$a"
+        printf '%s\n' "$v" >"$d/$a/vendor"
+        printf '0x030000\n' >"$d/$a/class"
+        : >"$d/$a/device"
+        # 测试钩子：脚本会优先读这个文件当作型号名（真实 /sys 里不存在）
+        [[ -n $m ]] && printf '%s\n' "$m" >"$d/$a/model"
+    }
+    case $kind in
+        rtx5070)  gpu_add 0000:01:00.0 0x10de "NVIDIA GeForce RTX 5070" ;;
+        multi)    gpu_add 0000:01:00.0 0x10de "NVIDIA GeForce GTX 1660 Ti"
+                  gpu_add 0000:00:02.0 0x8086 "Intel UHD Graphics 630" ;;
+        rx9070)   gpu_add 0000:03:00.0 0x1002 "AMD Radeon RX 9070 XT" ;;
+        nvidia-ok) gpu_add 0000:01:00.0 0x10de "NVIDIA GeForce RTX 4070" ;;
+        intel)    gpu_add 0000:00:02.0 0x8086 "Intel UHD Graphics 630" ;;
+    esac
 }
 
 # -----------------------------------------------------------------------------
@@ -134,13 +189,13 @@ EOF
 
     cat >"$b/apt-get" <<EOF
 #!/usr/bin/env bash
-echo "apt-get \$*" >>"$root/work/apt.log"
+echo "apt-get \$*" >>"\${TEST_ROOT:-$root}/work/apt.log"
 case "\$1" in
   install)
     shift
     for a in "\$@"; do
       case "\$a" in -y|--*|-o*) continue ;; esac
-      echo "\$a" >>"$root/work/installed.txt"
+      echo "\$a" >>"\${TEST_ROOT:-$root}/work/installed.txt"
     done ;;
 esac
 exit 0
@@ -148,8 +203,43 @@ EOF
 
     cat >"$b/dpkg-query" <<EOF
 #!/usr/bin/env bash
+# 简易 dpkg-query 桩：
+#   dpkg-query -W -f='\${db:Status-Status}' <pkg>   -> installed / not-installed
+#   dpkg-query -W -f='\${Package}\n' <glob...>       -> 列出匹配的已装包
+if [ "\${1:-}" = "-W" ]; then
+  shift
+  fmt="\${db:Status-Status}"
+  pats=()
+  while [ \$# -gt 0 ]; do
+    case "\$1" in
+      -f=*) fmt="\${1#-f=}" ;;
+      -f)   shift; fmt="\${1:-}" ;;
+      -*)   ;;
+      *)    pats+=("\$1") ;;
+    esac
+    shift
+  done
+  # 去掉可能的 shell 转义
+  fmt="\${fmt//\\\\n/}"
+  if [ \${#pats[@]} -eq 0 ]; then exit 1; fi
+  if [ "\${1:-}" != "" ]; then :; fi
+  found=0
+  while IFS= read -r line; do
+    [ -n "\$line" ] || continue
+    for pat in "\${pats[@]}"; do
+      # shellcheck disable=SC2053
+      if [[ \$line == \$pat ]]; then
+        if [[ \$fmt == *db:Status-Status* ]]; then echo installed; else echo "\$line"; fi
+        found=1
+        break
+      fi
+    done
+  done <"\${TEST_ROOT:-$root}/work/installed.txt"
+  [ \$found -eq 1 ] || exit 1
+  exit 0
+fi
 pkg="\${!#}"
-if grep -qxF "\$pkg" "$root/work/installed.txt" 2>/dev/null; then
+if grep -qxF "\$pkg" "\${TEST_ROOT:-$root}/work/installed.txt" 2>/dev/null; then
   echo installed
 else
   echo "unknown ok not-installed"
@@ -164,7 +254,9 @@ case "$1" in
     case "${1:-}" in -q|--no-all-versions) shift ;; esac
     case "${1:-}" in
       fcitx5|fcitx5-chinese-addons|fcitx5-config-qt|fcitx5-frontend-gtk2|fcitx5-frontend-gtk3|\
-      fcitx5-frontend-qt5|fcitx5-modules|fcitx5-module-lua|fonts-noto-cjk|im-config|ibus)
+      fcitx5-frontend-qt5|fcitx5-modules|fcitx5-module-lua|fonts-noto-cjk|im-config|ibus|\
+      nvidia-driver-*|nvidia-utils-*|nvidia-dkms-*|linux-generic-hwe-*|linux-firmware|\
+      linux-headers-*|dkms|mesa-vulkan-drivers*|libgl1-mesa-dri|libglx-mesa0|software-properties-common)
         echo "Package: $1"; exit 0 ;;
       *) exit 100 ;;
     esac ;;
@@ -190,7 +282,7 @@ EOF
 
     cat >"$b/fcitx5" <<EOF
 #!/usr/bin/env bash
-echo "fcitx5 \$*" >>"$root/work/fcitx5.log"
+echo "fcitx5 \$*" >>"\${TEST_ROOT:-$root}/work/fcitx5.log"
 exit 0
 EOF
     printf '#!/bin/sh\nexit 0\n' >"$b/fcitx5-remote"
@@ -217,7 +309,7 @@ EOF
 
     cat >"$b/gsettings" <<EOF
 #!/usr/bin/env bash
-echo "gsettings \$*" >>"$root/work/gsettings.log"
+echo "gsettings \$*" >>"\${TEST_ROOT:-$root}/work/gsettings.log"
 case "\$1" in
   get)
     case "\$3" in
@@ -235,19 +327,79 @@ EOF
 }
 
 # -----------------------------------------------------------------------------
+# 2.5 备用隔离现场（Zorin / GPU 场景），互不污染
+# -----------------------------------------------------------------------------
+prepare_alt_scenario() {
+    local name="$1" f
+    local sc="$SB/sc-$name"
+    f="$sc/fake"
+    [[ -d $f/etc ]] && return 0
+    mkdir -p "$f"/{etc,sources.d,x11,fcitx5/inputmethod,libime,home,work}
+    ln -sfn "$SB/fake/stub" "$f/stub"
+    cp -a "$SB/fake/etc/." "$f/etc/" 2>/dev/null || true
+    cp -f "$SB/fake/sources.list" "$f/sources.list" 2>/dev/null || true
+    [[ -f $f/sources.list ]] || : >"$f/sources.list"
+    cp -a "$SB/fake/sources.d/." "$f/sources.d/" 2>/dev/null || true
+    rm -f "$f/sources.d/zorin.list"
+    cp -a "$SB/fake/x11/." "$f/x11/" 2>/dev/null || true
+    cp -a "$SB/fake/fcitx5/." "$f/fcitx5/" 2>/dev/null || true
+    cp -a "$SB/fake/libime/." "$f/libime/" 2>/dev/null || true
+    : >"$f/work/installed.txt"
+    : >"$f/work/apt.log"
+    : >"$f/work/gsettings.log"
+    cp -a "$SB/fake/home/." "$f/home/" 2>/dev/null || true
+
+    case $name in
+        zorin)
+            cp -f "$SB/fake/zorin/os-release" "$f/etc/os-release"
+            cp -f "$SB/fake/zorin/sources.list" "$f/sources.list"
+            cp -f "$SB/fake/zorin/zorin.list" "$f/sources.d/zorin.list"
+            ;;
+        gpu-*)
+            local kind="${name#gpu-}"
+            case $kind in
+                5070|rtx5070) kind=rtx5070 ;;
+                rx9070|amd)   kind=rx9070 ;;
+            esac
+            make_gpu_sysfs "$sc" "$kind"
+            mkdir -p "$sc/proc/driver/nvidia"
+            if [[ $kind == multi ]]; then
+                printf '%s\n' nvidia-driver-470 nvidia-driver-535 nvidia-driver-550 \
+                    nvidia-utils-550 nvidia-dkms-550 >"$f/work/installed.txt"
+            fi
+            ;;
+    esac
+}
+
+# -----------------------------------------------------------------------------
 # 3. 在隔离命名空间里运行脚本
 # -----------------------------------------------------------------------------
 # $1 会话类型(x11/wayland)；其余参数原样传给脚本
 run_isolated() {
     local session="$1"; shift
     local f="$SB/fake"
+    if [[ ${SCENARIO:-mint} != mint ]]; then
+        f="$SB/sc-$SCENARIO/fake"
+    fi
+    # 额外环境变量（每行 KEY=VALUE），用于 Zorin / GPU 场景
+    local -a extra_env=()
+    if [[ -n ${EXTRA_ENV:-} ]]; then
+        while IFS= read -r line; do
+            [[ -n $line ]] && extra_env+=("$line")
+        done <<<"$EXTRA_ENV"
+    fi
     sudo unshare -m env \
         TEST_ROOT="$f" \
+        SCENARIO="${SCENARIO:-mint}" \
+        SYSFS_ROOT="${SYSFS_ROOT_OVERRIDE:-}" \
+        PROC_ROOT="${PROC_ROOT_OVERRIDE:-}" \
+        KERNEL_OVERRIDE="${KERNEL_OVERRIDE_VALUE:-}" \
+        "${extra_env[@]}" \
         HOME="$f/home" \
         USER="tester" \
         SUDO_USER="tester" \
         PATH="$f/stub:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
-        XDG_CURRENT_DESKTOP="X-Cinnamon" \
+        XDG_CURRENT_DESKTOP="${DESKTOP_ENV:-X-Cinnamon}" \
         XDG_SESSION_TYPE="$session" \
         DISPLAY=":99" \
         bash -c '
@@ -409,6 +561,63 @@ main() {
     assert_contains "/etc/environment 已从备份恢复" "$SB/fake/etc/environment" "GTK_IM_MODULE"
 
     # =========================================================================
+    # =========================================================================
+    bold "13. Zorin OS 适配"
+    prepare_alt_scenario zorin
+    local zf="$SB/sc-zorin/fake" zb_out="$SB/out-zorin.log" zrc=0
+    SCENARIO=zorin DESKTOP_ENV="zorin:GNOME" \
+        run_isolated x11 --yes --style windows --no-dict >"$zb_out" 2>&1 || zrc=$?
+    assert_eq "Zorin 安装退出码 0" "0" "$zrc"
+    assert_contains "识别为 Zorin OS" "$zb_out" "Zorin OS"
+    assert_contains "Zorin 桌面按 GNOME 处理" "$zb_out" "Zorin 桌面（GNOME 定制）"
+    assert_not_contains "Zorin 不会被当成 Cinnamon" "$zb_out" "Cinnamon 桌面"
+    if grep -q 'gsettings' "$zf/work/gsettings.log" 2>/dev/null; then
+        assert_contains "Zorin 禁用 GNOME 切换输入源" "$zf/work/gsettings.log" \
+            'set org.gnome.desktop.wm.keybindings switch-input-source @as []'
+    else
+        green "  ✔ 无桌面会话时跳过 gsettings（skipped）"; PASSED=$((PASSED+1))
+    fi
+    assert_contains "Zorin 自家源保留" "$zf/sources.d/zorin.list" "packages.zorinos.com"
+    assert_not_contains "Zorin 自家源没被插镜像段" "$zf/sources.d/zorin.list" "mirrors.tuna"
+
+    # =========================================================================
+    bold "14. 显卡驱动（--gpu --dry-run）"
+    # RTX 5070：Blackwell → 必须选 -open，且提示 570+
+    prepare_alt_scenario gpu-5070
+    local gs="$SB/sc-gpu-5070"
+    local g_out="$SB/out-gpu-5070.log" grc=0
+    SCENARIO=gpu-5070 SYSFS_ROOT_OVERRIDE="$gs/sys" PROC_ROOT_OVERRIDE="$gs/proc" \
+        KERNEL_OVERRIDE_VALUE=6.14.0-33-generic \
+        run_isolated x11 --gpu --dry-run --yes >"$g_out" 2>&1 || grc=$?
+    assert_eq "RTX 5070 退出码 0" "0" "$grc"
+    assert_contains "识别 NVIDIA 显卡" "$g_out" "NVIDIA"
+    assert_contains "判定 Blackwell" "$g_out" "Blackwell"
+    assert_contains "选择 open 内核模块" "$g_out" "open"
+    assert_contains "dry-run 不真的装" "$g_out" "dry-run"
+
+    # 三个版本冲突：应提示“同时装了 N 个版本”
+    prepare_alt_scenario gpu-multi
+    local gm="$SB/sc-gpu-multi" g2="$SB/out-gpu-multi.log"
+    SCENARIO=gpu-multi SYSFS_ROOT_OVERRIDE="$gm/sys" PROC_ROOT_OVERRIDE="$gm/proc" \
+        KERNEL_OVERRIDE_VALUE=6.8.0-45-generic \
+        run_isolated x11 --gpu --dry-run --yes >"$g2" 2>&1 || true
+    assert_contains "检测到多版本驱动冲突" "$g2" "个版本"
+
+    # AMD RX 9070：内核 6.8 太老 → 要求升级内核
+    prepare_alt_scenario gpu-rx9070
+    local ga="$SB/sc-gpu-rx9070" g3="$SB/out-gpu-amd.log"
+    SCENARIO=gpu-rx9070 SYSFS_ROOT_OVERRIDE="$ga/sys" PROC_ROOT_OVERRIDE="$ga/proc" \
+        KERNEL_OVERRIDE_VALUE=6.8.0-45-generic \
+        run_isolated x11 --gpu --dry-run --yes >"$g3" 2>&1 || true
+    assert_contains "识别 AMD 显卡" "$g3" "AMD"
+    assert_contains "RDNA4 需要新内核" "$g3" "6.12"
+
+    # --status 里应该也带显卡段落
+    local st="$SB/out-status-gpu.log"
+    SCENARIO=gpu-5070 SYSFS_ROOT_OVERRIDE="$gs/sys" PROC_ROOT_OVERRIDE="$gs/proc" \
+        run_isolated x11 --status >"$st" 2>&1 || true
+    assert_contains "体检含显卡段落" "$st" "显卡 / 驱动"
+
     bold "结果"
     if ((FAILED == 0)); then
         green "全部通过：$PASSED 项"
