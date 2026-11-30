@@ -1,18 +1,21 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  LinuxChines · Linux Mint 中文输入法「一键傻瓜式」安装 / 修复脚本
+#  LinuxChines · Linux 中文输入法 + 显卡驱动「一键傻瓜式」安装 / 修复脚本
 # -----------------------------------------------------------------------------
 #  项目主页 : https://github.com/elysianki4225-png/LinuxChines
-#  适用系统 : Linux Mint 21.x / 22.x（Cinnamon / MATE / XFCE，X11 与 Wayland）
-#             以及 Ubuntu 22.04 / 24.04（同源码包体系，理论可用）
+#  适用系统 : Linux Mint 21.x / 22.x（Cinnamon / MATE / XFCE）
+#             Zorin OS 16 / 17 / 18.x（GNOME 定制，含 Lite 的 XFCE）
+#             Ubuntu 22.04 / 24.04，以及其它基于 Ubuntu 的发行版
 #  许可证   : MIT
-#  版本     : 1.0.0
+#  版本     : 2.0.0
 # -----------------------------------------------------------------------------
 #  用法（任选其一）：
-#     bash install-zh-ime.sh               交互式安装（推荐，一路回车即可）
-#     bash install-zh-ime.sh --repair      装完不能打字？一键自动修复
-#     bash install-zh-ime.sh --status      只体检，不修改任何东西
-#     bash install-zh-ime.sh --uninstall   卸载本脚本所做的修改（恢复备份）
+#     bash install-zh-ime.sh               交互式：先问你要装输入法还是显卡驱动
+#     bash install-zh-ime.sh --ime         只装 / 修复中文输入法（原来的默认行为）
+#     bash install-zh-ime.sh --gpu         只装 / 修复显卡驱动（N 卡 40/50 系、A 卡）
+#     bash install-zh-ime.sh --repair      装完不能打字？一键自动修复输入法
+#     bash install-zh-ime.sh --status      只体检（输入法 + 显卡），不修改任何东西
+#     bash install-zh-ime.sh --uninstall   卸载本脚本对输入法所做的修改（恢复备份）
 #     bash install-zh-ime.sh --help        查看全部参数
 #
 #  常用参数：
@@ -32,7 +35,7 @@ set -Eeuo pipefail
 umask 022
 
 # ------------------------------------------------------------------ 常量
-readonly SCRIPT_VERSION="1.0.0"
+readonly SCRIPT_VERSION="2.0.0"
 readonly PROJECT_NAME="LinuxChines 中文输入法一键脚本"
 readonly PROJECT_URL="https://github.com/elysianki4225-png/LinuxChines"
 readonly STATE_DIR_NAME="linuxchines-ime"
@@ -51,6 +54,10 @@ STYLE_CHOICE=""          # windows | default | ask(安装完再问)
 INSTALL_DICT=""          # yes | no | ask
 FORCE=0                  # --force
 NO_START=0               # 不尝试启动 fcitx5（CI / SSH 用）
+NVIDIA_BRANCH=""         # --nvidia-branch N：强制指定驱动大版本
+MODE_EXPLICIT=0          # 用户是否在命令行里明确指定了要做什么
+SKIP_REBOOT_PROMPT=0     # --both 模式下先不弹重启，等两个都做完再问
+MESA_UNDO=0              # --gpu-undo-mesa：撤销 kisak-mesa PPA
 
 # ------------------------------------------------------------------ 用户 / 目标
 EUID_IS_ROOT=0
@@ -68,6 +75,9 @@ OS_BASE=""
 IS_MINT=0
 IS_UBUNTU=0
 IS_DEBIAN=0
+IS_ZORIN=0
+IS_POP=0
+DISTRO_LABEL=""          # 给用户看的发行版名字（Mint / Zorin OS / Ubuntu …）
 UBUNTU_CODENAME=""
 
 ARCH=""
@@ -390,10 +400,19 @@ parse_args() {
             --no-interactive) INTERACTIVE=no ;;
             --dry-run) DRY_RUN=1 ;;
             --verbose|-v) VERBOSE=1 ;;
-            --repair|--fix) MODE=repair ;;
-            --status|--check|--diagnose) MODE=status ;;
-            --uninstall|--remove) MODE=uninstall ;;
-            --install) MODE=install ;;
+            --ime|--input|--chinese|--fcitx) MODE=install; MODE_EXPLICIT=1 ;;
+            --gpu|--driver|--nvidia|--amdgpu) MODE=gpu; MODE_EXPLICIT=1 ;;
+            --both|--all) MODE=both; MODE_EXPLICIT=1 ;;
+            --nvidia-branch)
+                shift || true
+                [[ ${1:-} =~ ^[0-9]+$ ]] || die "--nvidia-branch 后面要跟大版本号，例如 580"
+                NVIDIA_BRANCH="$1"
+                ;;
+            --gpu-undo-mesa|--undo-mesa) MESA_UNDO=1 ;;
+            --repair|--fix) MODE=repair; MODE_EXPLICIT=1 ;;
+            --status|--check|--diagnose) MODE=status; MODE_EXPLICIT=1 ;;
+            --uninstall|--remove) MODE=uninstall; MODE_EXPLICIT=1 ;;
+            --install) MODE=install; MODE_EXPLICIT=1 ;;
             --style)
                 shift || true
                 case "${1:-}" in
@@ -477,20 +496,41 @@ detect_os() {
     if [[ $OS_ID == linuxmint ]]; then
         IS_MINT=1
         DISTRO_OK=1
+        DISTRO_LABEL="Linux Mint"
+    elif [[ $OS_ID == zorin ]]; then
+        IS_ZORIN=1
+        DISTRO_OK=1
+        DISTRO_LABEL="Zorin OS"
+    elif [[ $OS_ID == pop ]]; then
+        IS_POP=1
+        DISTRO_OK=1
+        DISTRO_LABEL="Pop!_OS"
     elif [[ $OS_ID == ubuntu ]]; then
         IS_UBUNTU=1
         DISTRO_OK=1
+        DISTRO_LABEL="Ubuntu"
     elif [[ $OS_ID == debian ]]; then
         IS_DEBIAN=1; : "$IS_DEBIAN"
         DISTRO_OK=1
+        DISTRO_LABEL="Debian"
     elif [[ $OS_BASE == *ubuntu* || $OS_BASE == *debian* ]]; then
         DISTRO_OK=1
+        DISTRO_LABEL="${OS_NAME:-$OS_ID}"
+    fi
+    [[ -n $DISTRO_LABEL ]] || DISTRO_LABEL="${OS_NAME:-Linux}"
+    # Zorin 的版本号是 16/17/18，它对应的 Ubuntu 代号在 UBUNTU_CODENAME 里
+    if ((IS_ZORIN)) && [[ -z $UBUNTU_CODENAME ]]; then
+        case $OS_VERSION in
+            16*) UBUNTU_CODENAME=focal ;;
+            17*) UBUNTU_CODENAME=jammy ;;
+            18*|19*) UBUNTU_CODENAME=noble ;;
+        esac
     fi
     if ! command -v apt-get >/dev/null 2>&1; then
-        die "这不是基于 APT 的系统（没找到 apt-get）。本脚本目前只支持 Linux Mint / Ubuntu / Debian。"
+        die "这不是基于 APT 的系统（没找到 apt-get）。本脚本支持 Linux Mint / Zorin OS / Ubuntu / Debian。"
     fi
     if ((!DISTRO_OK)); then
-        warn "未识别的系统：$OS_NAME $OS_VERSION（不是 Mint/Ubuntu/Debian）"
+        warn "未识别的系统：$OS_NAME $OS_VERSION（不是 Mint/Zorin/Ubuntu/Debian）"
         if ! ui_yesno "仍然尝试继续吗？（风险自负）" n; then
             exit 1
         fi
@@ -500,6 +540,12 @@ detect_os() {
         local major="${OS_VERSION%%.*}"
         if [[ $major =~ ^[0-9]+$ ]] && ((major < 21)); then
             warn "Linux Mint $OS_VERSION 版本较老，脚本会尽量适配，但可能出现软件包缺失。"
+        fi
+    fi
+    if ((IS_ZORIN)); then
+        local major="${OS_VERSION%%.*}"
+        if [[ $major =~ ^[0-9]+$ ]] && ((major < 16)); then
+            warn "Zorin OS $OS_VERSION 太老了（基于 Ubuntu 16.04），fcitx5 支持不完整，建议升级系统。"
         fi
     fi
     if [[ $(uname -m) == aarch64 || $ARCH == arm64 ]]; then
@@ -518,11 +564,13 @@ detect_session() {
             *cinnamon*) DESKTOP="cinnamon"; break ;;
             *xfce*)     DESKTOP="xfce";     break ;;
             *mate*)     DESKTOP="mate";     break ;;
+            *zorin*)    DESKTOP="gnome";    break ;;   # Zorin 是 GNOME 定制
             *gnome*)    DESKTOP="gnome";    break ;;
         esac
     done
     if [[ -z $DESKTOP ]]; then
-        if command -v cinnamon >/dev/null 2>&1; then DESKTOP="cinnamon"
+        if [[ -f /usr/share/zorin-desktop-session/xdg-current-desktop ]]; then DESKTOP="gnome"
+        elif command -v cinnamon >/dev/null 2>&1; then DESKTOP="cinnamon"
         elif command -v xfce4-session >/dev/null 2>&1; then DESKTOP="xfce"
         elif command -v mate-session >/dev/null 2>&1; then DESKTOP="mate"
         elif command -v gnome-shell >/dev/null 2>&1; then DESKTOP="gnome"
@@ -552,7 +600,7 @@ detect_session() {
         cinnamon) dname="Cinnamon 桌面" ;;
         xfce)     dname="Xfce 桌面" ;;
         mate)     dname="MATE 桌面" ;;
-        gnome)    dname="GNOME 桌面" ;;
+        gnome)    if ((IS_ZORIN)); then dname="Zorin 桌面（GNOME 定制）"; else dname="GNOME 桌面"; fi ;;
         *)        dname="未知桌面（按 Xfce 处理）" ;;
     esac
     local sname
@@ -779,6 +827,8 @@ print_status() {
     if ((FCITX4_INSTALLED)); then
         if ((IS_MINT)) && ver_ge "$OS_VERSION" "22"; then
             status_line bad "检测到旧版 fcitx4：Mint 22 及以后的「输入法」设置装的就是它，与 fcitx5 冲突，容易卡死"
+        elif ((IS_ZORIN)); then
+            status_line bad "检测到旧版 fcitx4：Zorin 的「语言支持」有时会装它，和 fcitx5 冲突，建议移除"
         else
             status_line warn "检测到旧版 fcitx4（建议换成 fcitx5）"
         fi
@@ -1062,26 +1112,35 @@ detect_series() {
 # 找出当前主仓库地址
 current_main_repo() {
     local f
-    for f in /etc/apt/sources.list /etc/apt/sources.list.d/official-package-repositories.list; do
+    for f in /etc/apt/sources.list /etc/apt/sources.list.d/official-package-repositories.list \
+             /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
         [[ -r $f ]] || continue
-        awk '/^deb(-src)? / && !/security/ {print $2; exit}' "$f" 2>/dev/null && return 0
+        # 只看 Ubuntu 官方源（它决定要不要换镜像）
+        grep -oE 'https?://([a-zA-Z0-9.-]+\.)?(archive|security)\.ubuntu\.com/ubuntu/?' "$f" 2>/dev/null |
+            head -n1 && return 0
     done
 }
 
 # 把 Ubuntu 官方源替换成国内镜像（失败则追加镜像源，不动原有结构）
 switch_mirror_to() {
-    local cand="$1" cand_sec="$2" f
-    for f in /etc/apt/sources.list /etc/apt/sources.list.d/official-package-repositories.list; do
+    local cand="$1" cand_sec="$2" f changed_any=0
+    for f in /etc/apt/sources.list /etc/apt/sources.list.d/official-package-repositories.list \
+             /etc/apt/sources.list.d/*.list; do
         [[ -f $f ]] || continue
         backup_file "$f" || true
         local tmp
         tmp=$(mktemp)
         sed -E \
-            -e "s#https?://([a-zA-Z0-9.-]+/)?archive\.ubuntu\.com/ubuntu/?#${cand}#g" \
-            -e "s#https?://([a-zA-Z0-9.-]+/)?security\.ubuntu\.com/ubuntu/?#${cand_sec}#g" \
-            -e "s#https?://cn\.archive\.ubuntu\.com/ubuntu/?#${cand}#g" \
+            -e "s#https?://([a-zA-Z0-9.-]+\.)?archive\.ubuntu\.com/ubuntu/?#${cand}#g" \
+            -e "s#https?://([a-zA-Z0-9.-]+\.)?security\.ubuntu\.com/ubuntu/?#${cand_sec}#g" \
+            -e "s#https?://([a-zA-Z0-9.-]+\.)?ubuntu\.com/ubuntu/?#${cand}#g" \
             "$f" >"$tmp" || { rm -f "$tmp"; continue; }
         if cmp -s "$f" "$tmp" 2>/dev/null; then
+            # 这个文件里没有 Ubuntu 官方源（例如 linuxmint / zorin 的自家源），跳过不动
+            if ! grep -qE '(archive|security)\.ubuntu\.com|ubuntu\.com/ubuntu' "$f" 2>/dev/null; then
+                rm -f "$tmp"
+                continue
+            fi
             # 文件里没有官方源写法：追加一段镜像源（同版本重复源允许，不会有副作用）
             {
                 echo ""
@@ -1096,7 +1155,9 @@ switch_mirror_to() {
         run_root cp "$tmp" "$f"
         rm -f "$tmp"
         MIRROR_CHANGED=1
+        changed_any=1
     done
+    ((changed_any)) || note "没有找到可替换的 Ubuntu 官方源，保持原样。"
 }
 
 maybe_switch_mirror() {
@@ -1108,7 +1169,8 @@ maybe_switch_mirror() {
         note "无法判断发行版代号，跳过镜像切换。"
         return 0
     fi
-    if ((!IS_UBUNTU && !IS_MINT)); then
+    # 只对「用 Ubuntu 官方源」的系统做镜像替换（Mint 的软件源结构不同，跳过）
+    if ((!IS_UBUNTU && !IS_ZORIN && !IS_POP)) && [[ $OS_BASE != *ubuntu* ]]; then
         return 0
     fi
 
@@ -1151,7 +1213,8 @@ maybe_switch_mirror() {
 
 restore_sources_from_backup() {
     local f
-    for f in /etc/apt/sources.list /etc/apt/sources.list.d/official-package-repositories.list; do
+    for f in /etc/apt/sources.list /etc/apt/sources.list.d/official-package-repositories.list \
+             /etc/apt/sources.list.d/*.list; do
         [[ -f $BACKUP_DIR/${f#/} ]] || continue
         run_root cp "$BACKUP_DIR/${f#/}" "$f" || true
     done
@@ -1312,7 +1375,7 @@ remove_sogou() {
         pkg_installed "$p" && rm_pkgs+=("$p")
     done
     if ((${#rm_pkgs[@]})); then
-        warn "检测到搜狗输入法：它是 fcitx4 时代的产物，在 Mint 上会导致「装了打不出字 / 卡死」。"
+        warn "检测到搜狗输入法：它是 fcitx4 时代的产物，在 Mint / Zorin 上都会导致「装了打不出字 / 卡死」。"
         if ui_yesno "卸载搜狗输入法吗？（推荐卸载，之后用 fcitx5 内置拼音，更稳）" y; then
             backup_file "$TARGET_HOME/.config/SogouPY" 2>/dev/null || true
             run_root env DEBIAN_FRONTEND=noninteractive apt-get purge -y "${rm_pkgs[@]}" || true
@@ -1333,7 +1396,7 @@ remove_sogou() {
     SOGOU_INSTALLED=0
 }
 
-# ibus：只“停用”，不卸载（Mint 很多组件依赖它）
+# ibus：只“停用”，不卸载（桌面很多组件依赖它）
 disable_ibus() {
     ((IBUS_INSTALLED)) || { note "没有安装 ibus。"; return 0; }
     if [[ $IM_FRAMEWORK == *ibus* ]] || ((IBUS_RUNNING)); then
@@ -1360,7 +1423,7 @@ EOF
                 fi
             fi
         fi
-        ok "ibus 已停用自启动（没卸载，避免影响 Mint 其他组件）"
+        ok "ibus 已停用自启动（没卸载，避免影响桌面其他组件）"
     else
         note "ibus 已安装但未启用，无需处理。"
     fi
@@ -1688,6 +1751,7 @@ cinnamon_keep_single_layout() {
     ((MULTI_LAYOUT)) || return 0
     warn "你的 Cinnamon 里配置了多个键盘布局。"
     note "Cinnamon 会自己处理多布局切换，与 fcitx5 一起用时 Mint 22 上有已知卡死问题。"
+    ((IS_ZORIN)) && note "（Zorin 用的是 GNOME 定制桌面，没有这个 Cinnamon 卡死问题，但仍建议只留一个布局。）"
     note "推荐做法：在 fcitx5 里添加需要的外语输入法（例如「键盘 - 德语」），Cinnamon 的「键盘」设置里只保留一个默认布局。"
     if ui_yesno "现在就帮你把 Cinnamon 的键盘布局精简为只保留第一个吗？" y; then
         local cur first
@@ -1732,14 +1796,30 @@ setup_xfce_integration() {
     log_line "Xfce 整合完成 ${schema}"
 }
 
-# Mint 自带的「输入法」设置 (mintlocale) 只认 ibus/fcitx，不认 fcitx5
+# Mint 自带的「输入法」设置 (mintlocale) 只认 ibus/fcitx，不认 fcitx5；
+# Zorin / Ubuntu 的「语言支持」也一样可能把框架改回 ibus。
 warn_about_mint_input_method_app() {
-    ((IS_MINT)) || return 0
     ((FCITX4_INSTALLED)) && return 0
-    if command -v mintlocale-im >/dev/null 2>&1 || [[ -f /usr/lib/linuxmint/mintlocale/im.py ]]; then
-        note "小提示：菜单里的「输入法」设置（mintlocale）只支持 ibus/fcitx4，不要用它来切换框架，"
-        note "         本脚本已经用 im-config 设成 fcitx5 了。"
+    if ((IS_MINT)); then
+        if command -v mintlocale-im >/dev/null 2>&1 || [[ -f /usr/lib/linuxmint/mintlocale/im.py ]]; then
+            note "小提示：菜单里的「输入法」设置（mintlocale）只支持 ibus/fcitx4，不要用它来切换框架，"
+            note "         本脚本已经用 im-config 设成 fcitx5 了。"
+        fi
+    elif command -v gnome-language-selector >/dev/null 2>&1 || [[ -f /usr/bin/gnome-language-selector ]]; then
+        note "小提示：${DISTRO_LABEL} 的「语言支持」里如果弹窗要你换回 ibus，点「忽略 / 保持」即可，"
+        note "         本脚本已经用 im-config 把框架设成 fcitx5 了。"
     fi
+}
+
+# Zorin / Ubuntu 上的「附加驱动」等图形工具提示（不影响输入法，只是提醒别装错）
+hud_note_desktop_apps() {
+    if ((IS_ZORIN)) && command -v zorin-additional-drivers >/dev/null 2>&1; then
+        note "Zorin 的「附加驱动」和本脚本的显卡功能是同一件事，用其中一个即可（不要同时装）。"
+    fi
+    if ((IS_ZORIN)) && [[ -f /etc/apt/sources.list.d/zorin.list ]]; then
+        log_line "Zorin 源：$(grep -m1 '^deb ' /etc/apt/sources.list.d/zorin.list 2>/dev/null || true)"
+    fi
+    return 0
 }
 
 # =============================================================================
@@ -2209,7 +2289,7 @@ banner() {
 LOGO
         printf '%s\n' "${C_RESET}"
     fi
-    say "${C_BOLD}Linux Mint 中文输入法 · 一键傻瓜式安装脚本 v$SCRIPT_VERSION${C_RESET}"
+    say "${C_BOLD}${DISTRO_LABEL:-Linux} 中文输入法 + 显卡驱动 · 一键傻瓜式脚本 v$SCRIPT_VERSION${C_RESET}"
     say "${C_DIM}$PROJECT_URL${C_RESET}"
     hr
 }
@@ -2221,6 +2301,8 @@ show_disclaimer() {
     say "  2. 清理旧 fcitx4 / 搜狗 / ibus 冲突"
     say "  3. 配置环境变量、自启动、快捷键"
     say "  4. 最后问你要不要改成 Windows 的切换习惯"
+    say ""
+    say "本脚本还能单独处理显卡驱动：bash $0 --gpu"
     say ""
     say "${C_YELLOW}所有被改动的文件都会先备份${C_RESET}（备份位置：~/.local/state/linuxchines-ime/）"
     say "${C_YELLOW}安装完需要注销一次再登录${C_RESET}（或者按提示重新登录），中文输入法才会全局生效。"
@@ -2401,7 +2483,7 @@ show_done() {
     [[ -n $LOG_FILE ]] && note "安装日志：$LOG_FILE"
     hr
     # 完成后可选重启
-    if interactive_on && (( ! DRY_RUN )); then
+    if ((!SKIP_REBOOT_PROMPT)) && interactive_on && (( ! DRY_RUN )); then
         if ui_yesno "现在立即重启让一切彻底生效吗？（推荐；也可以稍后自己注销重登）" n; then
             info "3 秒后重启……（Ctrl+C 取消）"
             sleep 3
@@ -2580,6 +2662,7 @@ do_uninstall() {
     say "   · 移除脚本写入的环境变量 / 自启动 / systemd 服务 / Flatpak 设置"
     say "   · 从备份恢复被修改的系统文件（软件源等）"
     say "   · 保留已安装的软件（你想彻底卸载 fcitx5，可之后执行 sudo apt remove fcitx5*）"
+    say "   · 显卡驱动不会被卸载（那样可能直接黑屏），只清理脚本加的软件源"
     say ""
     if ! ui_yesno "确定要撤销吗？" n; then
         say "已取消。"
@@ -2687,7 +2770,19 @@ do_uninstall() {
         fi
     done
 
-    step U6 "重启输入法"
+    step U6 "撤销显卡相关的软件源改动"
+    if command -v add-apt-repository >/dev/null 2>&1; then
+        if [[ -f $BACKUP_DIR/ppa.txt ]] || grep -q 'kisak' "$STATE_DIR"/mesa-ppa.txt 2>/dev/null; then
+            run_root add-apt-repository -y --remove ppa:kisak/kisak-mesa >/dev/null 2>&1 || true
+            ok "已移除 kisak-mesa PPA（Mesa 会随系统更新回到官方版本）"
+        fi
+        if [[ -f $STATE_DIR/gpu-driver.txt ]] && grep -q 'nvidia' "$STATE_DIR/gpu-driver.txt" 2>/dev/null; then
+            note "NVIDIA 驱动不会自动卸载（避免卸载后没有显示驱动）。"
+            note "确实要卸载：sudo apt purge 'nvidia-*' 'libnvidia-*' && sudo apt install xserver-xorg-video-nouveau"
+        fi
+    fi
+
+    step U7 "重启输入法"
     run_as_target pkill -x fcitx5 >/dev/null 2>&1 || true
     if command -v im-config >/dev/null 2>&1; then
         run_as_target im-config -n REMOVE >/dev/null 2>&1 || true
@@ -2702,16 +2797,1017 @@ do_uninstall() {
 backup_file_without_register() { :; }
 
 # =============================================================================
+#  十三、显卡驱动（NVIDIA 40/50 系 / AMD 全系列）
+# -----------------------------------------------------------------------------
+#  目标：解决「驱动装错了 / 装了好几个版本互相打架 / 根本没装驱动 / 装了但不
+#        加载」这些新手最常见的问题，并且不把能用的系统搞坏。
+#  原则：
+#    · 只装一个版本（冲突的根源就是多个版本并存）
+#    · 先检测、再说清楚要做什么、等你确认，然后才动手
+#    · 不自动重启，只提醒你手动重启
+#    · 不做 .run 安装（和 apt 混装最容易坏），只引导
+# =============================================================================
+
+GPU_VENDOR_NVIDIA=0
+GPU_VENDOR_AMD=0
+GPU_VENDOR_INTEL=0
+GPU_MODELS=""              # 多行：厂商|型号
+GPU_NVIDIA_ARCH=""         # blackwell / ada / ampere / turing / pascal / unknown
+GPU_NVIDIA_MODEL=""
+GPU_NVIDIA_LOADED=""       # /proc/driver/nvidia/version 里的版本
+GPU_NVIDIA_SMI_OK=0
+GPU_NVIDIA_SMI_VERSION=""
+GPU_NVIDIA_BRANCHES=""     # 已安装的驱动大版本，空格分隔
+GPU_NVIDIA_OPEN=0          # 已安装的是不是 open 内核模块
+GPU_NVIDIA_RUNFILE=0       # 是否有 .run 安装残留
+GPU_AMD_ARCH=""            # rdna4 / rdna35 / rdna3 / rdna2 / rdna1 / vega / older
+GPU_AMD_DRIVER=""          # amdgpu / radeon / none
+GPU_AMD_FW_MISSING=0
+GPU_KERNEL=""              # 内核版本（如 6.8.0-45-generic）
+GPU_KERNEL_SHORT=""
+GPU_MESA_VERSION=""
+GPU_SECURE_BOOT=-1         # 1=开 0=关 -1=未知
+GPU_HYBRID=0
+GPU_PROBLEMS=0
+# 允许测试时指向假的 sysfs / proc（真实运行时就是 /sys 与 /proc）
+SYSFS_ROOT="${SYSFS_ROOT:-/sys}"
+PROC_ROOT="${PROC_ROOT:-/proc}"
+KERNEL_OVERRIDE="${KERNEL_OVERRIDE:-}"
+
+# ---------------------------------------------------------------- 基础探测
+gpu_pci_devices() { # 输出：厂商|PCI地址，只用 sysfs，不依赖 lspci
+    local d v c
+    for d in "$SYSFS_ROOT"/bus/pci/devices/*; do
+        [[ -r $d/vendor && -r $d/class ]] || continue
+        v=$(cat "$d/vendor" 2>/dev/null) || continue
+        c=$(cat "$d/class" 2>/dev/null) || continue
+        [[ $c == 0x03* ]] || continue      # 03xx = 显示控制器
+        printf '%s|%s\n' "${v#0x}" "${d##*/}"
+    done
+}
+
+gpu_model_of() { # $1=PCI地址 -> 型号名（尽量拿到人类可读名称）
+    local addr="$1" name="" vendor_id=""
+    # 测试钩子：假 sysfs 里可以直接放一个 model 文件（真实系统没有这个文件）
+    if [[ -r $SYSFS_ROOT/bus/pci/devices/$addr/model ]]; then
+        tr -d '\n' <"$SYSFS_ROOT/bus/pci/devices/$addr/model" 2>/dev/null && return 0
+    fi
+    if command -v udevadm >/dev/null 2>&1; then
+        name=$(udevadm info --query=property --path="$SYSFS_ROOT/bus/pci/devices/$addr" 2>/dev/null |
+            sed -n 's/^ID_MODEL_FROM_DATABASE=//p' | head -n1) || name=""
+    fi
+    if [[ -z $name ]] && command -v lspci >/dev/null 2>&1; then
+        name=$(lspci -s "$(printf '%s' "$addr" | sed -E 's/^0000://; s/\.0$//')" 2>/dev/null |
+            sed -E 's/^[^:]*: [^:]*: //' || true)
+    fi
+    if [[ -z $name ]]; then
+        vendor_id=$(sed -n 's/^0x//p' "$SYSFS_ROOT/bus/pci/devices/$addr/vendor" 2>/dev/null || true)
+        case $vendor_id in
+            10de) name="NVIDIA 显卡" ;;
+            1002) name="AMD 显卡" ;;
+            8086) name="Intel 显卡" ;;
+            *)    name="未知显卡" ;;
+        esac
+    fi
+    printf '%s' "$name"
+}
+
+nvidia_arch_from_name() {
+    local n="${1,,}"
+    if [[ $n == *blackwell* || $n == *gb20[0-9]* ]] ||
+       [[ $n =~ rtx[^0-9]*50[0-9][0-9] ]]; then
+        printf 'blackwell'
+    elif [[ $n == *ada* || $n == *ad10[0-9]* ]] ||
+         [[ $n =~ rtx[^0-9]*40[0-9][0-9] ]]; then
+        printf 'ada'
+    elif [[ $n == *ampere* || $n == *ga10[0-9]* ]] ||
+         [[ $n =~ rtx[^0-9]*30[0-9][0-9] ]]; then
+        printf 'ampere'
+    elif [[ $n == *turing* || $n == *tu10[0-9]* ]] ||
+         [[ $n =~ rtx[^0-9]*20[0-9][0-9] || $n =~ gtx[^0-9]*16[0-9][0-9] ]]; then
+        printf 'turing'
+    elif [[ $n == *pascal* || $n == *gp10[0-9]* ]] ||
+         [[ $n =~ gtx[^0-9]*(10|9)[0-9][0-9] ]]; then
+        printf 'pascal'
+    else
+        printf 'unknown'
+    fi
+}
+
+amd_arch_from_name() {
+    local n="${1,,}"
+    if [[ $n =~ (rx|radeon)[^0-9]*(9[0-9]{3}) ]] || [[ $n == *navi4[0-9]* ]]; then
+        printf 'rdna4'
+    elif [[ $n == *strix* ]]; then
+        printf 'rdna35'
+    elif [[ $n =~ (rx|radeon)[^0-9]*7[0-9]{3} ]] || [[ $n == *navi3[0-9]* ]]; then
+        printf 'rdna3'
+    elif [[ $n =~ (rx|radeon)[^0-9]*6[0-9]{3} ]] || [[ $n == *navi2[0-9]* ]]; then
+        printf 'rdna2'
+    elif [[ $n =~ (rx|radeon)[^0-9]*5[0-9]{3} ]] || [[ $n == *navi1[0-9]* ]]; then
+        printf 'rdna1'
+    elif [[ $n == *vega* ]]; then
+        printf 'vega'
+    else
+        printf 'unknown'
+    fi
+}
+
+gpu_kernel_version() {
+    GPU_KERNEL="${KERNEL_OVERRIDE:-$(uname -r 2>/dev/null || true)}"
+    GPU_KERNEL_SHORT=$(printf '%s' "$GPU_KERNEL" | sed -E 's/^([0-9]+\.[0-9]+).*/\1/' || true)
+    [[ $GPU_KERNEL_SHORT =~ ^[0-9]+\.[0-9]+$ ]] || GPU_KERNEL_SHORT="0.0"
+}
+
+gpu_mesa_version() {
+    local v=""
+    v=$(dpkg-query -W -f='${Version}' libgl1-mesa-dri 2>/dev/null || true)
+    if [[ -z $v ]]; then v=$(dpkg-query -W -f='${Version}' libglx-mesa0 2>/dev/null || true); fi
+    GPU_MESA_VERSION=$(printf '%s' "$v" | sed -E 's/^[0-9]+:([0-9]+\.[0-9]+).*/\1/' || true)
+    [[ $GPU_MESA_VERSION =~ ^[0-9]+\.[0-9]+$ ]] || GPU_MESA_VERSION=""
+}
+
+gpu_secure_boot_state() {
+    GPU_SECURE_BOOT=-1
+    if command -v mokutil >/dev/null 2>&1; then
+        local out
+        out=$(mokutil --sb-state 2>/dev/null || true)
+        case $out in
+            *"SecureBoot enabled"*) GPU_SECURE_BOOT=1 ;;
+            *"SecureBoot disabled"*) GPU_SECURE_BOOT=0 ;;
+        esac
+    elif [[ -d /sys/firmware/efi ]]; then
+        GPU_SECURE_BOOT=-1   # EFI 系统但没装 mokutil
+    else
+        GPU_SECURE_BOOT=0    # 传统 BIOS 启动，不存在 Secure Boot
+    fi
+}
+
+# 已安装的、匹配给定 shell 通配符的包名（换行分隔，已去重）
+installed_pkgs_matching() {
+    local pat p
+    local -a out=()
+    for pat in "$@"; do
+        while IFS= read -r p; do
+            [[ -n $p ]] || continue
+            if pkg_installed "$p"; then out+=("$p"); fi
+        done < <(dpkg-query -W -f='${Package}\n' "$pat" 2>/dev/null || true)
+    done
+    if ((${#out[@]})); then
+        printf '%s\n' "${out[@]}" | awk '!seen[$0]++'
+    fi
+}
+
+nvidia_installed_branches() {
+    installed_pkgs_matching 'nvidia-driver-*' 'nvidia-dkms-*' 'nvidia-utils-*' |
+        sed -nE 's/^nvidia-(driver|dkms|utils)-([0-9]+).*/\2/p' | sort -un | tr '\n' ' '
+}
+
+nvidia_loaded_version() {
+    local f="$PROC_ROOT/driver/nvidia/version" v=""
+    if [[ -r $f ]]; then
+        v=$(sed -nE 's/.*Kernel Module +([0-9.]+).*/\1/p' "$f" | head -n1) || v=""
+    fi
+    if [[ -z $v ]] && command -v modinfo >/dev/null 2>&1; then
+        v=$(modinfo nvidia 2>/dev/null | sed -n 's/^version:[[:space:]]*//p' | head -n1) || v=""
+    fi
+    printf '%s' "$v"
+}
+
+detect_gpu() {
+    GPU_VENDOR_NVIDIA=0; GPU_VENDOR_AMD=0; GPU_VENDOR_INTEL=0
+    GPU_MODELS=""; GPU_NVIDIA_ARCH=""; GPU_NVIDIA_MODEL=""
+    GPU_NVIDIA_SMI_OK=0; GPU_NVIDIA_SMI_VERSION=""
+    GPU_NVIDIA_RUNFILE=0; GPU_AMD_ARCH=""; GPU_AMD_DRIVER=""
+    GPU_AMD_FW_MISSING=0; GPU_HYBRID=0; GPU_PROBLEMS=0
+    local line vendor addr model
+    while IFS='|' read -r vendor addr; do
+        [[ -n ${vendor:-} ]] || continue
+        model=$(gpu_model_of "$addr")
+        case $vendor in
+            10de) GPU_VENDOR_NVIDIA=1
+                  GPU_NVIDIA_MODEL=$model
+                  [[ -z $GPU_NVIDIA_ARCH || $GPU_NVIDIA_ARCH == unknown ]] &&
+                      GPU_NVIDIA_ARCH=$(nvidia_arch_from_name "$model")
+                  ;;
+            1002) GPU_VENDOR_AMD=1
+                  local arch
+                  arch=$(amd_arch_from_name "$model")
+                  [[ -z $GPU_AMD_ARCH || $GPU_AMD_ARCH == unknown ]] && GPU_AMD_ARCH=$arch
+                  case $arch in rdna*|vega) GPU_VENDOR_AMD=1 ;; esac
+                  ;;
+            8086) GPU_VENDOR_INTEL=1 ;;
+        esac
+        GPU_MODELS+="${vendor}|${model}"$'\n'
+    done < <(gpu_pci_devices)
+
+    # 混合显卡（笔记本）：独显 + 核显
+    local n=0
+    n=$(printf '%s' "$GPU_MODELS" | grep -c '|' || true)
+    [[ ${n:-0} -ge 2 ]] && GPU_HYBRID=1
+
+    gpu_kernel_version
+    gpu_mesa_version
+    gpu_secure_boot_state
+
+    # ---- NVIDIA 现状 ----
+    if ((GPU_VENDOR_NVIDIA)); then
+        GPU_NVIDIA_BRANCHES=$(nvidia_installed_branches)
+        GPU_NVIDIA_LOADED=$(nvidia_loaded_version)
+
+        if installed_pkgs_matching 'nvidia-driver-*-open' | grep -q .; then GPU_NVIDIA_OPEN=1; fi
+        if [[ -x /usr/bin/nvidia-uninstall ]] || compgen -G '/etc/.nvidia*' >/dev/null 2>&1 ||
+           [[ -d /usr/lib/nvidia/current ]]; then
+            GPU_NVIDIA_RUNFILE=1
+        fi
+        local smi=""
+        smi=$(nvidia-smi --query-gpu=driver_version,name --format=csv,noheader 2>/dev/null | head -n1 || true)
+        if [[ -n $smi ]]; then
+            GPU_NVIDIA_SMI_OK=1
+            GPU_NVIDIA_SMI_VERSION=$(printf '%s' "$smi" | cut -d, -f1 | tr -d ' ' || true)
+            local m2=""
+            m2=$(printf '%s' "$smi" | cut -d, -f2- | sed 's/^ //' || true)
+            [[ -n $m2 ]] && GPU_NVIDIA_MODEL="${m2}"
+        fi
+        if [[ -n $GPU_NVIDIA_LOADED ]]; then
+            GPU_NVIDIA_ARCH=$(nvidia_arch_from_name "$GPU_NVIDIA_MODEL")
+        fi
+    fi
+
+    # ---- AMD 现状 ----
+    if ((GPU_VENDOR_AMD)); then
+        if [[ -d $SYSFS_ROOT/module/amdgpu ]]; then
+            GPU_AMD_DRIVER=amdgpu
+        elif [[ -d $SYSFS_ROOT/module/radeon ]]; then
+            GPU_AMD_DRIVER=radeon
+        else
+            GPU_AMD_DRIVER=none
+        fi
+        # 是否缺 firmware（内核日志里最常见的报错）
+        local dmesg_out=""
+        if command -v dmesg >/dev/null 2>&1; then
+            dmesg_out=$(dmesg 2>/dev/null | grep -i 'amdgpu.*\(firmware\|failed\).*\(failed\|not found\|unable\)' | head -n3 || true)
+            if [[ -z $dmesg_out ]] && ((EUID_IS_ROOT)); then
+                dmesg_out=$(journalctl -k -b 2>/dev/null | grep -i 'amdgpu.*firmware' | head -n3 || true)
+            fi
+        fi
+        [[ -n $dmesg_out ]] && GPU_AMD_FW_MISSING=1
+    fi
+
+    log_line "GPU: nvidia=$GPU_VENDOR_NVIDIA($GPU_NVIDIA_MODEL/$GPU_NVIDIA_ARCH, branches=[$GPU_NVIDIA_BRANCHES], loaded=$GPU_NVIDIA_LOADED, smi=$GPU_NVIDIA_SMI_OK) amd=$GPU_VENDOR_AMD($GPU_AMD_ARCH, drv=$GPU_AMD_DRIVER, fw_missing=$GPU_AMD_FW_MISSING) kernel=$GPU_KERNEL mesa=$GPU_MESA_VERSION sb=$GPU_SECURE_BOOT"
+}
+
+# 显卡现状的“体检段落”（--status 与 --gpu 共用）
+print_gpu_report() {
+    local _before=$STATUS_PROBLEMS
+    say ""
+    say "【显卡 / 驱动】"
+    if ((!GPU_VENDOR_NVIDIA && !GPU_VENDOR_AMD && !GPU_VENDOR_INTEL)); then
+        status_line info "没有检测到独立显卡（虚拟机或只有 CPU 渲染）"
+        return 0
+    fi
+    local m
+    while IFS='|' read -r _ m; do
+        [[ -n ${m:-} ]] || continue
+        status_line info "显卡型号：$m"
+    done <<<"$GPU_MODELS"
+    status_line info "内核 ${GPU_KERNEL}${GPU_MESA_VERSION:+ / Mesa ${GPU_MESA_VERSION}}"
+    case $GPU_SECURE_BOOT in
+        1) status_line warn "Secure Boot 已开启：第三方 NVIDIA 模块需要签名，装完可能要进 BIOS 关掉（脚本会提示）" ;;
+        0) status_line ok "Secure Boot 未开启（装驱动不会有签名问题）" ;;
+        *) status_line info "Secure Boot 状态未知" ;;
+    esac
+    if ((GPU_HYBRID)); then
+        status_line info "检测到混合显卡（笔记本双显卡）：默认走核显，需要时用「用独立显卡运行」"
+    fi
+
+    if ((GPU_VENDOR_NVIDIA)); then
+        local arch_name
+        case $GPU_NVIDIA_ARCH in
+            blackwell) arch_name="Blackwell（RTX 50 系）" ;;
+            ada)       arch_name="Ada（RTX 40 系）" ;;
+            ampere)    arch_name="Ampere（RTX 30 系）" ;;
+            turing)    arch_name="Turing（RTX 20 / GTX 16 系）" ;;
+            pascal)    arch_name="Pascal（GTX 10 系）" ;;
+            *)         arch_name="未知" ;;
+        esac
+        status_line info "NVIDIA：${GPU_NVIDIA_MODEL:-未知型号}（${arch_name}）"
+        if [[ -n ${GPU_NVIDIA_BRANCHES// /} ]]; then
+            status_line info "已安装驱动大版本：${GPU_NVIDIA_BRANCHES}"
+        fi
+        if ((GPU_NVIDIA_SMI_OK)); then
+            status_line ok "NVIDIA 驱动工作正常（nvidia-smi 可用，版本 ${GPU_NVIDIA_SMI_VERSION}）"
+        elif [[ -n $GPU_NVIDIA_LOADED ]]; then
+            status_line bad "NVIDIA 模块已加载（$GPU_NVIDIA_LOADED）但 nvidia-smi 不能用：典型的版本冲突 / API mismatch"
+        elif [[ -n ${GPU_NVIDIA_BRANCHES// /} ]]; then
+            status_line bad "装了 NVIDIA 驱动（${GPU_NVIDIA_BRANCHES}）但内核模块没有加载：重启后仍这样就是装坏了或和内核版本不匹配"
+        else
+            status_line bad "没有安装 NVIDIA 驱动（现在用的是开源的 nouveau，性能很差且 50 系基本不能用）"
+        fi
+        local nb
+        nb=$(printf '%s' "$GPU_NVIDIA_BRANCHES" | wc -w)
+        if ((nb > 1)); then
+            status_line bad "同时装了 ${nb} 个版本的 NVIDIA 驱动（${GPU_NVIDIA_BRANCHES}）—— 这是「时好时坏 / 黑屏」的头号原因，需要只保留一个"
+        fi
+        if ((GPU_NVIDIA_RUNFILE)); then
+            status_line warn "发现 NVIDIA 官方 .run 安装痕迹：它和 apt 安装的驱动混用必坏，建议先卸载 .run 版"
+        fi
+        if [[ $GPU_NVIDIA_ARCH == blackwell ]]; then
+            if ((GPU_NVIDIA_OPEN == 0 && GPU_NVIDIA_SMI_OK)); then
+                status_line warn "RTX 50 系必须使用 open 内核模块；闭源模块在 50 系上会「No devices were found」"
+            fi
+        fi
+    fi
+
+    if ((GPU_VENDOR_AMD)); then
+        local a
+        case $GPU_AMD_ARCH in
+            rdna4)  a="RDNA4（RX 9000 系）" ;;
+            rdna35) a="RDNA3.5（Strix 核显）" ;;
+            rdna3)  a="RDNA3（RX 7000 系）" ;;
+            rdna2)  a="RDNA2（RX 6000 系）" ;;
+            rdna1)  a="RDNA（RX 5000 系）" ;;
+            vega)   a="Vega" ;;
+            *)      a="未知" ;;
+        esac
+        status_line info "AMD：${GPU_AMD_ARCH:+$a}"
+        case $GPU_AMD_DRIVER in
+            amdgpu) status_line ok "AMD 开源驱动 amdgpu 已加载（这是 AMD 官方推荐驱动）" ;;
+            radeon) status_line bad "用的是老的 radeon 驱动：新卡必须用 amdgpu，否则性能差一半以上" ;;
+            *)      status_line bad "amdGPU 内核模块没有加载（可能内核太老 / 显卡太新 / firmware 缺失）" ;;
+        esac
+        if ((GPU_AMD_FW_MISSING)); then
+            status_line bad "内核日志里有 amdgpu 固件加载失败：需要更新 linux-firmware（和内核）"
+        fi
+        case $GPU_AMD_ARCH in
+            rdna4)
+                if ver_ge "$GPU_KERNEL_SHORT" "6.12"; then
+                    status_line ok "内核版本满足 RDNA4 要求（≥ 6.12）"
+                else
+                    status_line bad "RDNA4（RX 9000 系）需要内核 ≥ 6.12，当前是 $GPU_KERNEL_SHORT：必须升级 HWE 内核"
+                fi
+                if [[ -n $GPU_MESA_VERSION ]] && ver_ge "$GPU_MESA_VERSION" "25.0"; then
+                    status_line ok "Mesa 版本满足 RDNA4 要求（≥ 25.0）"
+                else
+                    status_line warn "RDNA4 需要 Mesa ≥ 25.0，当前是 ${GPU_MESA_VERSION:-未知}"
+                fi
+                ;;
+            rdna3)
+                if ver_ge "$GPU_KERNEL_SHORT" "6.0"; then
+                    status_line ok "内核版本满足 RDNA3 要求（≥ 6.0）"
+                else
+                    status_line warn "RDNA3 建议内核 ≥ 6.0，当前是 $GPU_KERNEL_SHORT"
+                fi
+                ;;
+        esac
+    fi
+
+    if ((GPU_VENDOR_INTEL)) && ((!GPU_VENDOR_NVIDIA && !GPU_VENDOR_AMD)); then
+        status_line ok "Intel 核显：驱动在内核里，不需要额外安装"
+    fi
+    GPU_PROBLEMS=$((STATUS_PROBLEMS - _before))
+    if ((GPU_PROBLEMS > 0)); then
+        status_line info "运行 bash $0 --gpu 可以自动修复上面的问题"
+    fi
+}
+
+# ---------------------------------------------------------------- 选择与安装
+# 从 apt 里找出可用的 NVIDIA 驱动包（大版本从高到低）
+nvidia_available_branches() {
+    local names=""
+    names=$(apt-cache search --names-only '^nvidia-driver-[0-9]+(-open)?$' 2>/dev/null |
+        awk '{print $1}' || true)
+    if [[ -z $names ]]; then
+        names=$(apt-cache pkgnames nvidia-driver- 2>/dev/null | grep -E '^nvidia-driver-[0-9]+(-open)?$' || true)
+    fi
+    if [[ -z $names ]]; then
+        printf '%s\n' "570 575 580 590 550 535"
+        return 0
+    fi
+    printf '%s\n' "$names" | sed -nE 's/^nvidia-driver-([0-9]+).*/\1/p' | sort -unr | tr '\n' ' '
+}
+
+# 选择要装的驱动包：$1 = arch
+nvidia_pick_driver() {
+    local arch="$1"
+    local -a avail=()
+    local b
+    read -r -a avail <<<"$(nvidia_available_branches)"
+    local min=0
+    case $arch in
+        blackwell) min=570 ;;
+        ada)       min=525 ;;
+        *)        min=470 ;;
+    esac
+    # 老卡的“最高可用大版本”：NVIDIA 580 之后不再支持 Maxwell / Pascal / Volta，
+    # 对这些卡硬装最新版会「装上了但模块加载不了」，所以要设上限。
+    local max=999
+    case $arch in
+        pascal)  max=580 ;;
+        unknown) max=580 ;;
+    esac
+    local best="" best_open=""
+    for b in "${avail[@]}"; do
+        [[ $b =~ ^[0-9]+$ ]] || continue
+        ((b < min)) && continue
+        ((b > max)) && continue
+        if pkg_available "nvidia-driver-$b" && [[ -z $best ]]; then best="nvidia-driver-$b"; fi
+        if pkg_available "nvidia-driver-$b-open" && [[ -z $best_open ]]; then best_open="nvidia-driver-$b-open"; fi
+    done
+    # Blackwell 只能用 open；其它情况优先普通版（Zorin 官方也推荐 proprietary）
+    if [[ $arch == blackwell ]]; then
+        [[ -n $best_open ]] && { printf '%s' "$best_open"; return 0; }
+        # 退而求其次：server-open
+        for b in "${avail[@]}"; do
+            [[ $b =~ ^[0-9]+$ ]] || continue
+            ((b < min)) && continue
+            if pkg_available "nvidia-driver-$b-server-open"; then
+                printf 'nvidia-driver-%s-server-open' "$b"; return 0
+            fi
+        done
+        printf '%s' "${best_open:-}"
+        return 0
+    fi
+    [[ -n $best ]] && { printf '%s' "$best"; return 0; }
+    [[ -n $best_open ]] && { printf '%s' "$best_open"; return 0; }
+    # 最后问 ubuntu-drivers
+    if command -v ubuntu-drivers >/dev/null 2>&1; then
+        local d
+        d=$(ubuntu-drivers devices 2>/dev/null | awk '/recommended/ {print $3; exit}' || true)
+        [[ -n $d ]] && { printf '%s' "$d"; return 0; }
+    fi
+    printf ''
+}
+
+# 驱动安装需要 recommends（xorg 驱动、nvidia-settings 等都在 recommends 里）
+apt_install_driver() {
+    local -a pkgs=("$@")
+    ((${#pkgs[@]})) || return 0
+    wait_apt_lock
+    info "正在安装：${pkgs[*]}（体积较大，请耐心等待）"
+    if run_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --install-recommends \
+        -o Acquire::Retries=3 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
+        "${pkgs[@]}"; then
+        return 0
+    fi
+    warn "批量安装失败，尝试逐个安装并修复依赖……"
+    local p
+    for p in "${pkgs[@]}"; do
+        run_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --install-recommends \
+            -o Acquire::Retries=3 "$p" || warn "装不上：$p"
+    done
+    run_root env DEBIAN_FRONTEND=noninteractive apt-get -f install -y || true
+    return 0
+}
+
+# 确保 restricted / multiverse 组件存在（NVIDIA 驱动在 multiverse，Zorin 也在）
+ensure_apt_components() {
+    local f found=0
+    for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+        [[ -r $f ]] || continue
+        if grep -qE '(^deb[[:space:]].*(multiverse|restricted))|^Components:.*(multiverse|restricted)' "$f" 2>/dev/null; then
+            found=1; break
+        fi
+    done
+    if ((found)); then
+        return 0
+    fi
+    warn "软件源里没有启用 multiverse / restricted，NVIDIA 驱动装不上。"
+    if ! ui_yesno "现在帮你启用吗？（会修改软件源文件，已备份）" y; then
+        return 1
+    fi
+    local ubuntu_sources=""
+    for f in /etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list.d/*.sources; do
+        [[ -f $f ]] || continue
+        if grep -qE '^Components:.*main' "$f" 2>/dev/null; then
+            backup_file "$f"
+            run_root sed -i -E '/^Components:/ { /multiverse/! s/$/ multiverse/; /restricted/! s/$/ restricted/ }' "$f" || return 1
+            ubuntu_sources=1
+        fi
+    done
+    if [[ -z $ubuntu_sources ]]; then
+        for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list; do
+            [[ -f $f ]] || continue
+            backup_file "$f"
+            run_root sed -i -E '/^deb(-src)? / { /multiverse/! s/$/ multiverse/; /restricted/! s/$/ restricted/ }' "$f" || return 1
+        done
+    fi
+    apt_update
+    ok "已启用 multiverse / restricted"
+}
+
+nvidia_purge_all() {
+    local state="$STATE_DIR/gpu-removed-pkgs.txt"
+    mkdir -p "$STATE_DIR" 2>/dev/null || true
+    installed_pkgs_matching 'nvidia-*' 'libnvidia-*' 'linux-modules-nvidia-*' 'linux-objects-nvidia-*' \
+        'linux-signatures-nvidia-*' >"$state" 2>/dev/null || true
+    if [[ ! -s $state ]]; then
+        note "没有已安装的 NVIDIA 驱动包需要清理。"
+        return 0
+    fi
+    info "将卸载以下 NVIDIA 相关包（冲突的根源）："
+    sed 's/^/     /' "$state" | head -n 20
+    local cnt
+    cnt=$(wc -l <"$state" | tr -d ' ')
+    ((cnt > 20)) && note "……共 $cnt 个"
+    run_root env DEBIAN_FRONTEND=noninteractive apt-get purge -y 'nvidia-*' 'libnvidia-*' \
+        'linux-modules-nvidia-*' 'linux-objects-nvidia-*' 'linux-signatures-nvidia-*' || return 1
+    run_root rm -f /etc/modprobe.d/blacklist-nouveau.conf /etc/modprobe.d/nvidia-installer-disable-nouveau.conf 2>/dev/null || true
+    run_root update-initramfs -u 2>/dev/null || true
+    ok "旧 NVIDIA 驱动已清理干净"
+}
+
+fix_nvidia_conflicts() {
+    local nb
+    nb=$(printf '%s' "$GPU_NVIDIA_BRANCHES" | wc -w)
+    if ((GPU_NVIDIA_RUNFILE)); then
+        warn "检测到 NVIDIA 官方 .run 安装的驱动残留。"
+        note "它和 apt 安装的驱动混在一起，是「装了驱动反而黑屏」的典型原因。"
+        if ui_yesno "帮你卸载 .run 版驱动吗？（会执行 nvidia-uninstall，之后用 apt 装干净的）" y; then
+            if command -v nvidia-uninstall >/dev/null 2>&1; then
+                run_root nvidia-uninstall -s >/dev/null 2>&1 || run_root nvidia-installer --uninstall --silent >/dev/null 2>&1 || true
+                ok "已尝试卸载 .run 版驱动"
+            else
+                warn "找不到 nvidia-uninstall，将只清理 apt 包（可能需要你手动删除 /usr/lib/nvidia）"
+            fi
+        fi
+    fi
+    if ((nb > 1)); then
+        warn "发现 ${nb} 个版本的 NVIDIA 驱动同时安装：${GPU_NVIDIA_BRANCHES}"
+        note "多个版本会互相覆盖内核模块，导致「时好时坏 / 分辨率不对 / 黑屏」。"
+        return 0   # 统一交给 nvidia_purge_all 处理
+    fi
+    if [[ -n $GPU_NVIDIA_LOADED && -n $GPU_NVIDIA_BRANCHES ]] &&
+       [[ $GPU_NVIDIA_LOADED != ${GPU_NVIDIA_BRANCHES// /}* ]]; then
+        warn "内核里加载的驱动版本（$GPU_NVIDIA_LOADED）和安装的驱动版本（$GPU_NVIDIA_BRANCHES）不一致。"
+        note "这是 API mismatch，必须重装一次驱动。"
+    fi
+    return 0
+}
+
+do_nvidia_driver() {
+    say ""
+    info "NVIDIA 显卡：${GPU_NVIDIA_MODEL:-未知型号}"
+    local arch="$GPU_NVIDIA_ARCH"
+    local target=""
+    if [[ -n $NVIDIA_BRANCH ]]; then
+        local forced=""
+        if pkg_available "nvidia-driver-$NVIDIA_BRANCH"; then forced="nvidia-driver-$NVIDIA_BRANCH"; fi
+        if [[ -z $forced ]] && pkg_available "nvidia-driver-$NVIDIA_BRANCH-open"; then
+            forced="nvidia-driver-$NVIDIA_BRANCH-open"
+        fi
+        if [[ -z $forced ]] && pkg_available "nvidia-driver-$NVIDIA_BRANCH-server-open"; then
+            forced="nvidia-driver-$NVIDIA_BRANCH-server-open"
+        fi
+        if [[ -z $forced ]]; then
+            warn "指定的驱动版本 $NVIDIA_BRANCH 在软件源里不存在，改成自动选择。"
+        else
+            target="$forced"
+            note "按你的要求使用指定版本：$target"
+        fi
+    fi
+    if [[ -z $target ]]; then target=$(nvidia_pick_driver "$arch"); fi
+    if [[ -z $target ]]; then
+        warn "软件源里找不到适合这块卡的 NVIDIA 驱动。"
+        note "可能是软件源没刷新，或者显卡太新（需要 NVIDIA 官方 PPA / 官方 .run 安装包）。"
+        if ui_yesno "尝试添加 NVIDIA 官方 PPA（ppa:graphics-drivers/ppa）后再找一次吗？" y; then
+            add_graphics_drivers_ppa
+            target=$(nvidia_pick_driver "$arch")
+        fi
+    fi
+    if [[ -z $target ]]; then
+        err "仍然没有可用的驱动包。请手动到 NVIDIA 官网下载对应驱动，或在「软件和更新 → 附加驱动」里选择。"
+        return 1
+    fi
+
+    # 计划说明
+    say ""
+    say "${C_BOLD}打算这样做：${C_RESET}"
+    local n=1
+    if ((GPU_NVIDIA_RUNFILE)) || [[ -n ${GPU_NVIDIA_BRANCHES// /} ]]; then
+        say "  $n) 卸载现有的 NVIDIA 驱动（不管装了几个版本，全部清掉，避免冲突）"; n=$((n + 1))
+    fi
+    say "  $n) 安装 ${C_BOLD}${target}${C_RESET}"; n=$((n + 1))
+    if [[ $arch == blackwell ]]; then
+        say "     · RTX 50 系（Blackwell）必须用 open 内核模块，已自动选择对应版本"
+    fi
+    say "  $n) 重新生成启动镜像，并检查驱动是否正常"; n=$((n + 1))
+    say "  $n) 提示你重启（不会自动重启）"
+    if ((GPU_SECURE_BOOT == 1)); then
+        say ""
+        warn "Secure Boot 是开着的。Ubuntu 仓库里的驱动模块是签过名的，通常能直接加载；"
+        note "如果重启后 nvidia-smi 仍然报错，需要进 BIOS 关掉 Secure Boot（Zorin 官方也这么建议）。"
+    fi
+    if ((GPU_HYBRID)); then
+        note "这是双显卡笔记本：装好后默认用核显省电，玩游戏/渲染时可以用「用 NVIDIA 显卡运行」。"
+    fi
+    say ""
+    if ! ui_yesno "按上面的计划执行吗？" y; then
+        say "好的，没有做任何修改。"
+        return 0
+    fi
+
+    ensure_apt_components || { warn "软件源缺少必要组件，停止。"; return 1; }
+    ensure_state_dir
+
+    step G1 "清理冲突的 NVIDIA 驱动"
+    fix_nvidia_conflicts
+    if ((GPU_NVIDIA_RUNFILE)) || [[ -n ${GPU_NVIDIA_BRANCHES// /} ]] ||
+       installed_pkgs_matching 'nvidia-*' 'libnvidia-*' | grep -q .; then
+        nvidia_purge_all || { err "卸载旧驱动失败，停止（系统没有进一步改动）"; return 1; }
+    fi
+
+    step G2 "安装 $target"
+    local -a extra=()
+    # 保证内核头文件和 DKMS 齐全（驱动编译需要）
+    local hdr="linux-headers-${KERNEL_OVERRIDE:-$(uname -r)}"
+    if ! pkg_installed "$hdr"; then
+        extra+=("$hdr")
+    fi
+    pkg_installed dkms || extra+=(dkms)
+    apt_install_driver "$target" "${extra[@]}" || true
+
+    step G3 "验证"
+    if ((DRY_RUN)); then
+        note "[dry-run] 不做真实校验（真实运行时会检查 $target 是否装上）"
+    elif ! pkg_installed "$target"; then
+        err "$target 安装失败。系统里目前没有可用的 NVIDIA 驱动，但也没有被弄坏。"
+        note "排查：运行 bash $0 --status 看「显卡 / 驱动」段落"
+        note "可以试试换一个版本：bash $0 --gpu --nvidia-branch 580"
+        return 1
+    fi
+    ok "驱动包已安装：$target"
+    run_root update-initramfs -u >/dev/null 2>&1 || true
+    if command -v nvidia-modprobe >/dev/null 2>&1; then
+        run_root nvidia-modprobe -u -c 0 >/dev/null 2>&1 || true
+    fi
+    local v=""
+    v=$(nvidia_loaded_version)
+    if ((DRY_RUN)); then
+        note "[dry-run] 跳过内核模块检查"
+    elif [[ -n $v ]]; then
+        ok "内核模块已加载，版本 $v"
+    else
+        note "内核模块要重启后才会加载（现在还没重启，这是正常的）。"
+    fi
+
+    # 记录，方便以后撤销/排查
+    {
+        echo "时间: $(date -Is)"
+        echo "显卡: ${GPU_NVIDIA_MODEL:-未知}"
+        echo "架构: $arch"
+        echo "安装: $target"
+        [[ -n $v ]] && echo "内核模块: $v"
+    } >"$STATE_DIR/gpu-driver.txt" 2>/dev/null || true
+
+    step G4 "完成"
+    show_gpu_done "nvidia"
+    return 0
+}
+
+add_graphics_drivers_ppa() {
+    # 只在用户同意时添加；并且保证能撤销
+    if ((DRY_RUN)); then print_dry "add-apt-repository ppa:graphics-drivers/ppa"; return 0; fi
+    if ! command -v add-apt-repository >/dev/null 2>&1; then
+        run_root apt-get install -y software-properties-common || return 1
+    fi
+    run_root add-apt-repository -y ppa:graphics-drivers/ppa || return 1
+    apt_update
+}
+
+do_amd_driver() {
+    say ""
+    local a
+    case $GPU_AMD_ARCH in
+        rdna4)  a="RDNA4（RX 9000 系）" ;;
+        rdna35) a="RDNA3.5" ;;
+        rdna3)  a="RDNA3（RX 7000 系）" ;;
+        rdna2)  a="RDNA2（RX 6000 系）" ;;
+        rdna1)  a="RDNA（RX 5000 系）" ;;
+        vega)   a="Vega" ;;
+        *)      a="未知型号" ;;
+    esac
+    info "AMD 显卡：${a}"
+    note "AMD 不需要单独装「驱动」——驱动就在内核里（amdgpu），真正要保证的是：内核够新、Mesa 够新、firmware 齐全。"
+
+    local need_kernel=0 need_mesa=0 need_fw=0 need_blacklist=0
+    case $GPU_AMD_ARCH in
+        rdna4)
+            ver_ge "$GPU_KERNEL_SHORT" "6.12" || need_kernel=1
+            if [[ -z $GPU_MESA_VERSION ]] || ! ver_ge "$GPU_MESA_VERSION" "25.0"; then need_mesa=1; fi
+            ;;
+        rdna35)
+            ver_ge "$GPU_KERNEL_SHORT" "6.10" || need_kernel=1
+            ;;
+        rdna3)
+            ver_ge "$GPU_KERNEL_SHORT" "6.0" || need_kernel=1
+            if [[ -n $GPU_MESA_VERSION ]] && ! ver_ge "$GPU_MESA_VERSION" "22.2"; then need_mesa=1; fi
+            ;;
+    esac
+    ((GPU_AMD_FW_MISSING)) && need_fw=1
+    [[ $GPU_AMD_DRIVER == radeon ]] && need_blacklist=1
+    [[ $GPU_AMD_DRIVER == none ]] && need_kernel=1
+
+    if ((!need_kernel && !need_mesa && !need_fw && !need_blacklist)); then
+        ok "你的 AMD 显卡状态正常，不需要做任何事。"
+        if [[ $GPU_AMD_DRIVER == amdgpu ]]; then
+            note "amdgpu 已加载、内核和 Mesa 版本都够用。"
+        fi
+        return 0
+    fi
+
+    say ""
+    say "${C_BOLD}打算这样做：${C_RESET}"
+    local n=1
+    if ((need_kernel)); then
+        say "  $n) 安装/升级硬件支持内核（HWE）—— 新显卡必需"; n=$((n + 1))
+    fi
+    if ((need_fw)); then
+        say "  $n) 更新 linux-firmware（补上显卡固件，解决 amdgpu 加载失败）"; n=$((n + 1))
+    fi
+    if ((need_mesa)); then
+        say "  $n) 更新 Mesa 图形库（RDNA4 需要 ≥ 25.0）"; n=$((n + 1))
+    fi
+    if ((need_blacklist)); then
+        say "  $n) 让新卡改用 amdgpu（不再用老的 radeon）"; n=$((n + 1))
+    fi
+    say "  $n) 提示你重启"
+    say ""
+    if ! ui_yesno "按上面的计划执行吗？" y; then
+        say "好的，没有做任何修改。"
+        return 0
+    fi
+    ensure_state_dir
+    ensure_apt_components || true
+
+    step A1 "更新内核 / 固件 / Mesa"
+    local -a pkgs=()
+    if ((need_kernel || need_fw)); then
+        # 先刷新软件列表，HWE 内核在 -updates 里
+        apt_update || true
+        case $UBUNTU_CODENAME in
+            noble)  pkg_available linux-generic-hwe-24.04 && pkgs+=(linux-generic-hwe-24.04) ;;
+            jammy)  pkg_available linux-generic-hwe-22.04 && pkgs+=(linux-generic-hwe-22.04) ;;
+            *)      pkg_available linux-generic-hwe-24.04 && pkgs+=(linux-generic-hwe-24.04) ;;
+        esac
+        pkgs+=(linux-firmware)
+    fi
+    if ((need_mesa)); then
+        # 仓库里的 mesa 先升级；仍不够时再考虑 PPA
+        run_root apt-get install -y --only-upgrade mesa-vulkan-drivers libgl1-mesa-dri libglx-mesa0 2>/dev/null || true
+        gpu_mesa_version
+        if [[ -z $GPU_MESA_VERSION ]] || ! ver_ge "$GPU_MESA_VERSION" "25.0"; then
+            warn "仓库里的 Mesa 太旧（${GPU_MESA_VERSION:-未知}），RDNA4 需要 ≥ 25.0。"
+            note "官方推荐用 kisak-mesa PPA（社区维护的 Mesa 新版本，稳定性可接受）。"
+            if ui_yesno "添加 kisak-mesa PPA 并升级 Mesa 吗？（可以随时用 --gpu-undo-mesa 撤销）" y; then
+                        if ((DRY_RUN)); then
+                    print_dry "add-apt-repository ppa:kisak/kisak-mesa"
+                elif ! interactive_on && ((!ASSUME_YES)); then
+                    # 非交互且没有 --yes：不擅自添加第三方源
+                    note "（非交互模式，跳过自动添加 PPA。需要时手动运行：sudo add-apt-repository ppa:kisak/kisak-mesa）"
+                else
+                    if ! command -v add-apt-repository >/dev/null 2>&1; then
+                        run_root apt-get install -y software-properties-common || true
+                    fi
+                    run_root add-apt-repository -y ppa:kisak/kisak-mesa || true
+                    printf 'ppa:kisak/kisak-mesa\n' >>"$STATE_DIR/mesa-ppa.txt" 2>/dev/null || true
+                    apt_update || true
+                    run_root apt-get install -y --only-upgrade mesa-vulkan-drivers libgl1-mesa-dri libglx-mesa0 || warn "Mesa 升级失败"
+                    gpu_mesa_version
+                fi
+            fi
+        fi
+        # 32 位 Mesa（Steam / Wine 需要）
+        if dpkg --print-foreign-architectures 2>/dev/null | grep -q i386; then
+            pkgs+=(mesa-vulkan-drivers:i386)
+        fi
+    fi
+    if ((${#pkgs[@]})); then
+        apt_install "${pkgs[@]}"
+    fi
+
+    if ((need_blacklist)); then
+        step A2 "改用 amdgpu 驱动"
+        backup_file /etc/modprobe.d/radeon-blacklist.conf 2>/dev/null || true
+        if ((DRY_RUN)); then
+            print_dry "写 /etc/modprobe.d/radeon-blacklist.conf"
+        else
+            run_root tee /etc/modprobe.d/radeon-blacklist.conf >/dev/null <<'EOF' || true
+# 由 LinuxChines 生成：新 AMD 显卡必须用 amdgpu，禁用老的 radeon
+blacklist radeon
+EOF
+            run_root update-initramfs -u >/dev/null 2>&1 || true
+        fi
+        ok "已设置优先使用 amdgpu"
+    fi
+
+    step A3 "验证"
+    local missing=0
+    if ((need_kernel)); then
+        if pkg_installed linux-generic-hwe-24.04 || pkg_installed linux-generic-hwe-22.04 || ((DRY_RUN)); then
+            ok "HWE 内核已装好（重启后生效）"
+        else
+            warn "HWE 内核没装上，可能是软件源里没有（请先 apt update）"; missing=1
+        fi
+    fi
+    if ((need_fw)); then
+        ok "linux-firmware 已更新"
+    fi
+    if ((need_mesa)) && [[ -n $GPU_MESA_VERSION ]]; then
+        note "当前 Mesa 版本：$GPU_MESA_VERSION"
+    fi
+
+    {
+        echo "时间: $(date -Is)"
+        echo "显卡: AMD ${a}"
+        echo "内核: $GPU_KERNEL"
+        echo "Mesa: ${GPU_MESA_VERSION:-未知}"
+        echo "动作: kernel=$need_kernel fw=$need_fw mesa=$need_mesa blacklist=$need_blacklist"
+    } >"$STATE_DIR/gpu-driver.txt" 2>/dev/null || true
+
+    step A4 "完成"
+    ((missing)) && warn "有项目没完成，重启后再运行一次 bash $0 --gpu 复查。"
+    show_gpu_done "amd"
+    return 0
+}
+
+show_gpu_done() {
+    local kind="$1"
+    say ""
+    hr
+    printf '%s\n' "${C_GREEN}${C_BOLD}🎉 显卡驱动处理完成！${C_RESET}"
+    hr
+    say "现在 ${C_BOLD}必须重启一次${C_RESET}，驱动才会真正生效："
+    say "   · 开始菜单 → 电源 → 重启"
+    say "   · 或者终端执行：sudo reboot"
+    say ""
+    say "${C_BOLD}重启后怎么确认成功：${C_RESET}"
+    if [[ $kind == nvidia ]]; then
+        say "   · 打开终端，输入 ${C_BOLD}nvidia-smi${C_RESET}：能看到显卡型号和显存占用就说明成功"
+        say "   · 分辨率 / 刷新率正常，没有黑屏或闪烁"
+        say "   · 如果黑屏：开机时在 GRUB 菜单选「Advanced options」→ 上一个内核，能救回来"
+        say "   · 如果 nvidia-smi 报 couldn't communicate：先重启；还不行再运行一次 bash $0 --gpu"
+        if ((GPU_SECURE_BOOT == 1)); then
+            say "   · Secure Boot 开着且驱动加载失败 → 进 BIOS 关闭 Secure Boot"
+        fi
+        if ((GPU_HYBRID)); then
+            say "   · 双显卡：需要时可以 ${C_BOLD}prime-select nvidia${C_BOLD}（性能模式）或 prime-select intel（省电）"
+        fi
+    else
+        say "   · 终端输入 ${C_BOLD}glxinfo -B${C_RESET} 或 ${C_BOLD}vulkaninfo --summary${C_RESET} 看是否识别到显卡"
+        say "   · ${C_BOLD}uname -r${C_RESET} 确认内核版本已经是新的（如 6.14 / 6.17）"
+        say "   · 如果开机黑屏：GRUB 里选旧内核启动，然后运行 --status 看哪里不合适"
+    fi
+    say ""
+    say "想撤销驱动改动？见 ${C_BOLD}bash $0 --help${C_RESET} 里的说明（驱动不会自动卸载，避免把系统弄坏）。"
+    note "本次记录：$STATE_DIR/gpu-driver.txt"
+    hr
+    if ((!SKIP_REBOOT_PROMPT)) && interactive_on && ((!DRY_RUN)); then
+        if ui_yesno "现在就重启吗？（默认不重启，你可以自己选时间）" n; then
+            info "3 秒后重启……（Ctrl+C 取消）"
+            sleep 3
+            run_root systemctl reboot 2>/dev/null || run_root reboot
+        else
+            say "好的，记得稍后自己重启。"
+        fi
+    fi
+}
+
+# 撤销 kisak-mesa PPA
+do_gpu_undo_mesa() {
+    banner
+    say "模式：撤销 Mesa 第三方软件源（kisak-mesa）"
+    detect_os
+    detect_target_user
+    if [[ ! -f $STATE_DIR/mesa-ppa.txt ]]; then
+        note "没有找到记录：本脚本没有添加过 Mesa 第三方源。"
+        note "如果你的系统里有 ppa:kisak/kisak-mesa，可以手动移除："
+        say "  sudo add-apt-repository --remove ppa:kisak/kisak-mesa && sudo apt update"
+        return 0
+    fi
+    if ! ui_yesno "确定要移除 kisak-mesa PPA 吗？（之后 Mesa 会回到官方版本）" y; then
+        say "已取消。"
+        return 0
+    fi
+    if command -v add-apt-repository >/dev/null 2>&1; then
+        run_root add-apt-repository -y --remove ppa:kisak/kisak-mesa || true
+    else
+        local x
+        for x in /etc/apt/sources.list.d/kisak-ubuntu-kisak-mesa-*.list; do
+            [[ -f $x ]] || continue
+            backup_file "$x"
+            run_root rm -f "$x"
+        done
+    fi
+    rm -f "$STATE_DIR/mesa-ppa.txt" 2>/dev/null || true
+    apt_update || true
+    ok "已移除。当前 Mesa 版本：$(gpu_mesa_version 2>/dev/null; printf '%s' "${GPU_MESA_VERSION:-未知}")"
+    note "如果需要，运行 sudo apt install --reinstall mesa-vulkan-drivers libgl1-mesa-dri 回到官方版本。"
+}
+
+# 显卡模式入口
+do_gpu() {
+    banner
+    say "模式：${C_BOLD}显卡驱动安装 / 修复${C_RESET}（NVIDIA 40/50 系、AMD 全系列）"
+    preflight_gpu
+    hud_note_desktop_apps
+
+    say ""
+    print_gpu_report
+    say ""
+
+    if ((!GPU_VENDOR_NVIDIA && !GPU_VENDOR_AMD)); then
+        if ((GPU_VENDOR_INTEL)); then
+            ok "这台机器只有 Intel 核显，驱动在内核里，不需要安装任何东西。"
+        else
+            warn "没有检测到独立显卡（可能是虚拟机，或者显卡没被识别）。"
+        fi
+        return 0
+    fi
+
+    if ((GPU_VENDOR_NVIDIA && GPU_VENDOR_AMD)); then
+        ui_choice "检测到 NVIDIA 和 AMD 两块显卡，要处理哪一个？" \
+            "NVIDIA（${GPU_NVIDIA_MODEL:-未知型号}）" \
+            "AMD（${GPU_AMD_ARCH:-未知型号}）" \
+            "两个都要"
+        case $CHOICE in
+            1) do_nvidia_driver ;;
+            2) do_amd_driver ;;
+            *) do_nvidia_driver || true; do_amd_driver || true ;;
+        esac
+        return 0
+    fi
+    if ((GPU_VENDOR_NVIDIA)); then
+        do_nvidia_driver
+    else
+        do_amd_driver
+    fi
+}
+
+preflight_gpu() {
+    step 0 "环境检查"
+    detect_os
+    detect_session
+    detect_gpu
+    ROOT_FREE_MB=$(df -Pm / 2>/dev/null | awk 'NR==2 {print $4}') || ROOT_FREE_MB=0
+    [[ $ROOT_FREE_MB =~ ^[0-9]+$ ]] || ROOT_FREE_MB=0
+    if ((UID != 0)); then
+        if ! sudo -v 2>/dev/null; then
+            die "需要管理员权限来安装驱动。请在终端里用你的账户运行本脚本，并输入密码。"
+        fi
+        ok "管理员权限正常"
+    fi
+    if ((ROOT_FREE_MB < 2000)); then
+        warn "根分区剩余 ${ROOT_FREE_MB}MB：NVIDIA 驱动 + 内核更新大约需要 1.5~3GB。"
+        if ! ui_yesno "空间可能不够，仍然继续吗？" n; then
+            exit 1
+        fi
+    else
+        ok "磁盘空间充足（剩余 ${ROOT_FREE_MB}MB）"
+    fi
+    if [[ $SESSION_TYPE == wayland ]] && ((GPU_VENDOR_NVIDIA)); then
+        note "提示：NVIDIA 在 Wayland 下有时不如 X11 稳，出问题可以注销后选「Xorg / X11」会话。"
+    fi
+}
+
+# 首次进入时的模式选择
+choose_mode() {
+    if interactive_on; then
+        ui_choice "你想做什么？" \
+            "安装 / 修复中文输入法（推荐先做这个）" \
+            "安装 / 修复显卡驱动（NVIDIA 40/50 系、AMD 全系列）" \
+            "两个都做（先输入法，再显卡驱动）" \
+            "只体检，不修改系统"
+        case $CHOICE in
+            1) MODE=install ;;
+            2) MODE=gpu ;;
+            3) MODE=both ;;
+            4) MODE=status ;;
+        esac
+    else
+        MODE=install
+    fi
+}
+
+# =============================================================================
 #  十四、自检模式（不修改系统，供测试 & 用户排查）
 # =============================================================================
 run_self_test() {
     banner
-    say "模式：自检（不修改系统）"
+    say "模式：自检（不修改系统，输入法 + 显卡一起看）"
     detect_os
     detect_session
     detect_im_state
+    detect_gpu
     print_status
+    print_gpu_report
     say ""
+    if ((STATUS_PROBLEMS == 0)) && ((GPU_PROBLEMS == 0)); then
+        say "${C_GREEN}结论：输入法和显卡都没有发现问题。${C_RESET}"
+    else
+        say "输入法问题可以运行：bash $0 --ime"
+        say "显卡问题可以运行：bash $0 --gpu"
+    fi
     say "自检完成。"
 }
 
@@ -2727,8 +3823,30 @@ main() {
     STATE_DIR="$TARGET_HOME/.local/state/$STATE_DIR_NAME"
     BACKUP_DIR="$STATE_DIR/backup-$(date +%Y%m%d-%H%M%S)"
 
+    # 撤销 kisak-mesa PPA（只有加了才需要撤）
+    if ((MESA_UNDO)); then
+        do_gpu_undo_mesa
+        return 0
+    fi
+
+    # 没有明确指定模式，而且用户是交互式运行：先问他今天想做什么
+    if ((!MODE_EXPLICIT)) && [[ $MODE == install ]]; then
+        if interactive_on; then
+            banner
+            detect_os
+            say ""
+            note "这个脚本现在能做两件事：中文输入法（fcitx5）和显卡驱动（N 卡 40/50 系、A 卡全系列）。"
+            choose_mode
+            if [[ $MODE != install && $MODE != status ]]; then
+                detect_gpu
+            fi
+        fi
+    fi
+
     case $MODE in
         install)   do_install ;;
+        gpu)       do_gpu ;;
+        both)      SKIP_REBOOT_PROMPT=1; do_install; say ""; SKIP_REBOOT_PROMPT=0; do_gpu ;;
         repair)    do_repair ;;
         status)    run_self_test ;;
         uninstall) do_uninstall ;;

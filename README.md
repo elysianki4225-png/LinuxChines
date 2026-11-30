@@ -1,13 +1,116 @@
-# LinuxChines · Linux Mint 中文输入法一键安装
+# LinuxChines · 中文输入法 + 显卡驱动 一键安装
 
-> 给 **Linux Mint**（以及 Ubuntu 22.04 / 24.04）新装系统用的中文输入法脚本。
-> 一条命令，装好就能打中文；装歪了能一键修复，不想要了能一键还原。
+> 给 **Linux Mint / Zorin OS / Ubuntu**（22.04 / 24.04 系）新装系统用的傻瓜式脚本。
+> 能装中文输入法，也能修显卡驱动（N 卡 40/50 系、A 卡全系列）；
+> 装歪了能一键修复，不想要了能一键还原。
 
 ```bash
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/elysianki4225-png/LinuxChines/main/install-zh-ime.sh)"
 ```
 
+运行后先问你「装输入法还是显卡驱动」，直接回车就是装输入法。
+
 > 打不开 raw.githubusercontent.com？用下面的「离线用法」，或者先把文件下载下来再运行。
+
+---
+
+## 它现在能做两件事
+
+运行脚本后，它会先问你想做什么：
+
+```
+你想做什么？
+  1) 安装 / 修复中文输入法（推荐先做这个）
+  2) 安装 / 修复显卡驱动（NVIDIA 40/50 系、AMD 全系列）
+  3) 两个都做（先输入法，再显卡驱动）
+  4) 只体检，不修改系统
+```
+
+也可以直接用参数跳过提问：
+
+```bash
+bash install-zh-ime.sh --ime     # 只弄中文输入法
+bash install-zh-ime.sh --gpu     # 只弄显卡驱动
+bash install-zh-ime.sh --both    # 两个都弄
+bash install-zh-ime.sh --status  # 只体检（输入法 + 显卡都看）
+```
+
+---
+
+## 显卡驱动部分
+
+### 能解决什么
+
+| 你的情况 | 脚本会做什么 |
+| --- | --- |
+| **N 卡 RTX 40/50 系，没装驱动** | 自动识别型号，选出对应版本的驱动装上（50 系必须用 `-open` 内核模块，脚本自动选） |
+| **装了好几个版本的驱动**（最常见！） | 先全部彻底 `purge` 掉，再只装一个干净版本 —— 多版本并存是「时好时坏 / 黑屏 / 分辨率不对」的头号原因 |
+| **装了驱动但 `nvidia-smi` 报错**（couldn't communicate / API mismatch） | 判定为版本冲突，重装一遍并检查内核模块是否真的加载 |
+| **以前用 NVIDIA 官方 `.run` 装过** | 检测出 `.run` 残留（它和 apt 装的一起用必坏），引导你先卸掉 |
+| **A 卡新卡（RX 9000 系）没驱动** | AMD 驱动在内核里，真正缺的是**内核版本 + Mesa + 固件**，脚本按需升级 HWE 内核、`linux-firmware`、Mesa |
+| **A 卡加载了老 `radeon` 驱动** | 改成 `amdgpu`（新卡必须用这个，否则性能差一半） |
+| **Secure Boot 开着** | 提前告诉你可能加载不了模块，并给出关闭步骤 |
+| **笔记本双显卡** | 说明装完怎么用 `prime-select` 切性能 / 省电 |
+
+### 怎么用
+
+```bash
+bash install-zh-ime.sh --gpu                 # 自动检测 + 自动选驱动
+bash install-zh-ime.sh --gpu --dry-run       # 先看它会做什么，不动系统
+bash install-zh-ime.sh --gpu --nvidia-branch 580   # 指定驱动大版本
+bash install-zh-ime.sh --gpu-undo-mesa       # 撤销 kisak-mesa 软件源
+```
+
+流程永远是这样的：**检测 → 打印报告 → 告诉你要做什么 → 你确认 → 才动手**。
+装完只提示你重启，**不会自动重启**。
+
+### 各代 N 卡的驱动对应关系
+
+| 显卡 | 架构 | 需要的驱动 | 说明 |
+| --- | --- | --- | --- |
+| RTX 50 系（5060~5090） | Blackwell | **570 以上 + 必须 `-open`** | 闭源模块在 50 系上会报 `No devices were found` |
+| RTX 40 系（4060~4090） | Ada | 525 以上，`-open` 也可以 | 脚本优先选普通版（Zorin 官方也推荐 proprietary） |
+| RTX 30 / 20 系、GTX 16 系 | Ampere / Turing | 470 以上 | |
+| GTX 10 系 | Pascal | 470 ~ 580 | 580 之后不再支持，脚本自动设上限 |
+
+### A 卡各代的要求
+
+| 显卡 | 架构 | 内核 | Mesa |
+| --- | --- | --- | --- |
+| RX 9000 系（9070 / 9060） | RDNA4 | **≥ 6.12** | **≥ 25.0** |
+| RX 7000 系 | RDNA3 | ≥ 6.0 | ≥ 22.2 |
+| RX 6000 / 5000 系 | RDNA2 / 1 | 系统自带即可 | 系统自带即可 |
+
+> RX 9000 系在 Mint 22 / Zorin 17 这种老底子上**必须要新内核**。
+> 脚本会装 HWE 内核；如果仓库里的 Mesa 还不够新，会问你要不要加 `kisak-mesa` PPA
+> （可以随时 `--gpu-undo-mesa` 撤销）。
+
+### 安全说明
+
+- 驱动操作全部支持 `--dry-run` 预演
+- 卸载会先列清单、再执行，已装的包名记录在 `~/.local/state/linuxchines-ime/gpu-removed-pkgs.txt`
+- 不做 `.run` 安装（它和 apt 混装最容易坏），只引导你自己删
+- 卸载脚本**不会**卸载显卡驱动（那样可能直接黑屏），只清理脚本加的软件源
+
+---
+
+## 支持的发行版
+
+| 发行版 | 输入法 | 显卡驱动 | 备注 |
+| --- | --- | --- | --- |
+| **Linux Mint 21.x / 22.x** | ✅ | ✅ | Cinnamon / MATE / XFCE |
+| **Zorin OS 16 / 17 / 18.x** | ✅ | ✅ | GNOME 定制桌面，已按 GNOME 处理快捷键；自家 `packages.zorinos.com` 源不会被改 |
+| **Ubuntu 22.04 / 24.04** | ✅ | ✅ | 同源代码 |
+| Pop!\_OS、其它 Ubuntu 衍生版 | ✅ 理论可用 | ✅ | 按 `ID_LIKE=ubuntu` 识别 |
+| Debian | ⚠️ 未充分测试 | ⚠️ | 软件包名可能不同 |
+
+Zorin 上特别处理了这些点：
+
+- `/etc/os-release` 里 `ID=zorin`，脚本能正确识别并显示「Zorin OS」
+- Zorin 用 `XDG_CURRENT_DESKTOP=zorin:GNOME`，会走 **GNOME 的快捷键冲突处理**（禁用 `Super+Space` 切输入源）
+- Zorin 的软件源是 `sources.list.d/zorin.list` + `archive.ubuntu.com`，换国内镜像时**只改 Ubuntu 源，不动 Zorin 自家源**
+- Zorin 的「语言支持」可能弹窗要把框架改回 ibus，脚本会提示你忽略
+- Zorin 的「附加驱动」和本脚本的 `--gpu` 是同一件事，用其中一个就行
 
 ---
 
@@ -26,6 +129,8 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/elysianki4225-png/LinuxC
 | 中文候选框显示方块 | 缺中文字体 | 自动装 `fonts-noto-cjk` 并生成 `zh_CN.UTF-8` |
 | 用的是 Flatpak 版微信 / QQ / Chrome | 打不出中文 | 自动给 Flatpak 打通输入法 |
 | 装完发现和 Windows 手感不一样 | Ctrl+空格 / Shift 用不顺手 | **最后会问你是不是 Windows 用户，要不要改成 Windows 习惯** |
+
+（以上是输入法部分。显卡驱动部分见上一节。）
 
 所有被改动的文件都会先备份，`--uninstall` 可以一键还原。
 
@@ -125,6 +230,11 @@ bash install-zh-ime.sh --version      查看版本
 
 | 参数 | 作用 |
 | --- | --- |
+| `--ime` / `--input` / `--chinese` | 只处理中文输入法（原来的默认行为） |
+| `--gpu` / `--driver` / `--nvidia` | 只处理显卡驱动 |
+| `--both` / `--all` | 先输入法，再显卡驱动 |
+| `--nvidia-branch N` | 强制指定 NVIDIA 驱动大版本（如 `580`） |
+| `--gpu-undo-mesa` | 撤销脚本添加的 kisak-mesa 软件源 |
 | `-y`, `--yes` | 无人值守，全部用推荐选项（适合批量装机） |
 | `--dry-run` | 只演示会做什么，不真正改系统 |
 | `--style windows` | 安装时直接用 Windows 切换习惯，不再询问 |
@@ -188,6 +298,7 @@ fcitx5-configtool     # 图形化配置（加输入法、改快捷键）
 | X11 | ✅ 已验证 |
 | Wayland | ✅ 支持（写不同的环境变量，并补 Xwayland 配置） |
 | Ubuntu 22.04 / 24.04 | ✅ 理论可用（同一套软件包） |
+| Zorin OS 16 / 17 / 18.x | ✅ 支持 |
 | Debian | ⚠️ 未测试 |
 | ARM64 | ✅ 会自动识别架构（GTK 缓存路径等） |
 
@@ -331,7 +442,55 @@ sudo apt remove fcitx5 fcitx5-chinese-addons
 </details>
 
 <details>
-<summary><b>Q12. 和 fcitx5-rime / 中州韵 / 五笔冲突吗？</b></summary>
+<summary><b>Q12. 我是 RTX 50 系，装完黑屏 / nvidia-smi 报 No devices were found？</b></summary>
+
+50 系（Blackwell）**必须用 open 内核模块**，闭源版装上了也不认卡。运行：
+
+```bash
+bash install-zh-ime.sh --gpu
+```
+
+脚本会自动选 `nvidia-driver-5xx-open`。如果已经装错了，它会先 purge 再装。
+还不行的话：
+
+- 开机时在 GRUB 选「Advanced options」→ 旧内核进系统
+- 检查 `bash install-zh-ime.sh --status` 里「显卡 / 驱动」那段
+
+</details>
+
+<details>
+<summary><b>Q13. 显卡驱动装了好几个版本，现在动不动黑屏？</b></summary>
+
+这是最典型的情况。运行 `bash install-zh-ime.sh --gpu`，它会：
+
+1. 列出所有已装的 `nvidia-*` / `libnvidia-*` 包
+2. 全部 purge（记录清单到状态目录）
+3. 重新生成 initramfs
+4. 只装一个正确版本
+
+</details>
+
+<details>
+<summary><b>Q14. 我的 AMD RX 9070 装完系统很卡 / 分辨率不对？</b></summary>
+
+RX 9000 系（RDNA4）需要**内核 ≥ 6.12 + Mesa ≥ 25.0**，而 Mint 22 / Zorin 17 自带的内核太老。
+运行 `bash install-zh-ime.sh --gpu`，脚本会装 HWE 内核、更新固件，
+Mesa 不够新时会问你要不要加 `kisak-mesa` PPA。
+
+重启后 `uname -r` 确认内核是新版本（6.14 / 6.17 之类）。
+
+</details>
+
+<details>
+<summary><b>Q15. Zorin OS 上能用吗？</b></summary>
+
+可以，和 Mint 一样用。Zorin 的桌面是 GNOME 定制的，脚本会自动走 GNOME 分支处理快捷键。
+唯一要注意的是 Zorin 自带的「附加驱动」和本脚本的 `--gpu` 功能重复，**用其中一个就好**。
+
+</details>
+
+<details>
+<summary><b>Q16. 和 fcitx5-rime / 中州韵 / 五笔冲突吗？</b></summary>
 
 不冲突。脚本会优先保留你已经装好的中文输入法引擎（rime、五笔、双拼等），
 没有的话才装拼音。`fcitx5-configtool` 里可以随时增删。
@@ -350,7 +509,7 @@ tests/run-tests.sh     # 集成测试：在 mount namespace 里模拟一台 Mint
 ```bash
 bash -n install-zh-ime.sh                        # 语法检查
 shellcheck -S info install-zh-ime.sh             # 静态检查
-sudo bash tests/run-tests.sh                     # 跑集成测试（56 项）
+sudo bash tests/run-tests.sh                     # 跑集成测试（71 项）
 sudo KEEP=1 bash tests/run-tests.sh              # 保留现场，方便看日志
 ```
 
@@ -358,6 +517,6 @@ sudo KEEP=1 bash tests/run-tests.sh              # 保留现场，方便看日�
 `~/.config`、`/usr/share/fcitx5` 全换成假的，再用 stub 的 `apt`/`gsettings`/`fcitx5`
 记录调用，最后断言配置内容是否正确。需要 root（mount namespace）。
 
-当前状态：**56 / 56 通过**。
+当前状态：**71 / 71 通过**（含 Zorin OS 场景和 RTX 5070 / 多版本冲突 / RX 9070 三个显卡场景）。
 
 许可证：MIT
